@@ -16,7 +16,8 @@ from fastapi import Depends, Query, status
 import jwt
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
@@ -911,7 +912,13 @@ async def _prepare_chat(
             history_messages.append(AIMessage(content=message["content"]))
 
     initial_state = {
-        "messages": [*history_messages, HumanMessage(content=request.message)],
+        # History is rebuilt for each new turn. Replace checkpoint messages so
+        # add_messages does not append another copy of all prior turns.
+        "messages": [
+            RemoveMessage(id=REMOVE_ALL_MESSAGES),
+            *history_messages,
+            HumanMessage(content=request.message),
+        ],
         "user_id": current_user["id"],
         "username": current_user.get("username", ""),
         "session_id": session_id,

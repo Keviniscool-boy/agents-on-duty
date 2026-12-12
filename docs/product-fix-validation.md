@@ -20,3 +20,20 @@
 范围：本步验证存储配置及消息双写/回退，不构成整站验收；没有验证真实模型回答质量或其余产品改进。
 
 下一步：以同一LangGraph线程连续多轮调用，验证历史消息重复追加风险，再决定消息ID及历史组装修复方式。
+
+## 第二步 避免每轮历史重复追加到检查点
+
+问题：API每轮从消息存储重新构造历史消息，而图的messages使用add_messages合并。重建消息没有原消息ID，因此第二轮起会将旧消息重复追加到持久化状态。
+
+修改：通过RemoveMessage/REMOVE_ALL_MESSAGES在新回合替换图中的消息列表，再加入本次读取的历史与当前消息。会话归属和待审核/待恢复检查仍先执行；人工审核恢复使用原有Command路径。
+
+验证：
+
+- 修改前新增图级回归，在第二轮复现重复历史。
+- 使用真实AsyncSqliteSaver、真实API历史组装和实际Supervisor图，验证同线程12轮对话的消息内容与顺序精确等于最近历史加当前消息，超过20条消息窗口后不保留已淘汰历史。
+- 另一个场景每轮关闭SQLite连接并重新构建图，再从相同checkpoint恢复，连续12轮通过。
+- 两场景均使用临时SQLite和假模型，不写用户业务数据，不调用模型服务。
+- `python -m pytest test_chat_context_history.py test_human_in_the_loop.py test_handoff_tickets.py test_compliance_loop.py -q`全部通过。
+- `git diff --check`通过。
+
+范围：本步消除新回合重复拼接，并在下一个正常新回合重建消息；尚未增加原文分页、摘要或token预算，也未完成失败消息先行持久化。
