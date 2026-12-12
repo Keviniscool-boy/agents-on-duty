@@ -29,6 +29,8 @@ from typing import Any, Iterator
 
 import pymysql
 
+from storage.history_order import history_timestamp
+
 
 class MySQLUnavailableError(RuntimeError):
     """MySQL 自检或访问失败时抛出。调用方捕获后进入下一级兜底。"""
@@ -561,6 +563,43 @@ class MySQLStore:
                 "DELETE FROM short_term_messages WHERE session_id = %s",
                 (session_id,),
             )
+
+    def get_message_archive(
+        self, session_id: str, user_id: str, limit: int, before: tuple | None = None
+    ) -> list[dict[str, Any]]:
+        """从持久化原文按游标取一页，不经过最近消息缓存。返回内部排序键。"""
+        boundary = " AND (m.created_at, 'chat', m.id) < (CAST(%s AS DATETIME(6)), %s, %s)" if before else ""
+        params = [session_id, user_id, *(before or ()), limit]
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT m.id, m.role, m.content, m.created_at, u.message_id, u.status, a.response_json "
+                "FROM short_term_messages m "
+                "LEFT JOIN chat_turns u ON u.user_row_id = m.id "
+                "LEFT JOIN chat_turns a ON a.assistant_row_id = m.id "
+                "WHERE m.session_id = %s AND (m.user_id = %s OR m.user_id = '')"
+                + boundary + " ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
+                tuple(params),
+            )
+            rows = cursor.fetchall()
+        messages = []
+        for row_id, role, content, created_at, message_id, status, response_json in rows:
+            message = {
+                "history_id": f"chat:{row_id}", "role": role, "content": content,
+                "timestamp": str(created_at),
+                "_sort_key": (history_timestamp(created_at), "chat", row_id),
+            }
+            if message_id:
+                message.update(message_id=message_id, status=status)
+            if response_json:
+                response = json.loads(response_json)
+                message["meta"] = {
+                    name: response[name] for name in (
+                        "current_agent", "intent", "compliance_passed", "compliance_reason",
+                        "awaiting_human", "order_cards", "knowledge_decision", "handoff_required", "trace_id",
+                    ) if name in response
+                }
+            messages.append(message)
+        return messages
 
 
 mysql_store = MySQLStore()

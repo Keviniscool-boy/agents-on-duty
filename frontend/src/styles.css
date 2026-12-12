@@ -262,6 +262,8 @@ button:focus-visible, .text-button:focus-visible {
 }
 .messages::-webkit-scrollbar { width: 6px; }
 .messages::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; }
+.history-pagination { text-align: center; margin-bottom: 16px; min-height: 32px; }
+.history-pagination .error { font-size: 12px; margin: 4px 0; }
 .empty-state { text-align: center; color: var(--ink-soft); padding: 48px 20px; }
 .empty-state h3 { font-size: 15px; color: var(--ink); }
 .empty-state p { font-size: 13px; }

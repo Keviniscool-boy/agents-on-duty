@@ -63,3 +63,24 @@ def test_chat_history_replaces_checkpoint_messages(tmp_path, monkeypatch, restar
                     await turn(graph)
 
     asyncio.run(exercise())
+
+
+def test_model_window_stays_bounded_when_many_human_notices_exist(monkeypatch):
+    from unittest.mock import AsyncMock
+    from langchain_core.messages import HumanMessage, AIMessage
+
+    messages = [{"role": "user", "content": f"hot-{i}", "timestamp": "2026-12-01T00:00:00+00:00"} for i in range(20)]
+    notices = [{"role": "assistant", "content": f"notice-{i}", "timestamp": "2026-12-02T00:00:00+00:00"} for i in range(25)]
+    monkeypatch.setattr(api_main, "short_term_memory", SimpleNamespace(max_turns=20, get_history=AsyncMock(return_value=messages)))
+    monkeypatch.setattr(api_main, "list_handoff_messages", lambda *a: notices)
+    monkeypatch.setattr(api_main, "session_exists", lambda *a: True)
+    monkeypatch.setattr(api_main, "user_owns_session", lambda *a: True)
+    monkeypatch.setattr(api_main, "save_session_owner", lambda *a: None)
+    monkeypatch.setattr(api_main, "has_pending_handoff", lambda *a: False)
+    monkeypatch.setattr(api_main, "has_pending_refund", lambda *a: False)
+    monkeypatch.setattr(api_main, "graph", SimpleNamespace(aget_state=AsyncMock(return_value=SimpleNamespace(tasks=[], values={}, next=()))))
+    _, state, _ = asyncio.run(api_main._prepare_chat(
+        api_main.ChatRequest(message="你好", session_id="window-test"), {"id": "owner"}
+    ))
+    context = [m.content for m in state["messages"] if isinstance(m, (HumanMessage, AIMessage))]
+    assert context == [*[f"notice-{i}" for i in range(5, 25)], "你好"]

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from storage.after_sales_policy import evaluate
+from storage.history_order import history_timestamp
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "after_sales.sqlite3"
 
@@ -687,6 +688,42 @@ def list_handoff_messages(session_id: str, user_id: str) -> list[dict]:
         for row in questions
     )
     return notices
+
+
+def get_handoff_history(
+    session_id: str, user_id: str, limit: int, before: tuple | None = None
+) -> list[dict]:
+    """按同一游标分页读取已完成恢复答复与客服追问，不载入全部通知。"""
+    boundary = " WHERE (sort_time, source, id) < (?, ?, ?)" if before else ""
+    with closing(_connect()) as db:
+        db.create_function("history_timestamp", 1, history_timestamp, deterministic=True)
+        rows = db.execute(
+            "SELECT * FROM ("
+            "SELECT id, 'handoff' AS source, response AS content, "
+            "COALESCE(completed_at, created_at) AS timestamp, "
+            "history_timestamp(COALESCE(completed_at, created_at)) AS sort_time "
+            "FROM handoff_outbox WHERE session_id = ? AND user_id = ? AND status = 'done' AND response != '' "
+            "UNION ALL "
+            "SELECT a.id, 'question' AS source, a.note AS content, a.created_at AS timestamp, "
+            "history_timestamp(a.created_at) AS sort_time "
+            "FROM workbench_actions a JOIN refund_requests r ON r.id = a.refund_id "
+            "WHERE r.session_id = ? AND r.user_id = ? AND a.action = 'need_info'"
+            ")" + boundary + " ORDER BY sort_time DESC, source DESC, id DESC LIMIT ?",
+            (session_id, user_id, session_id, user_id, *(before or ()), limit),
+        ).fetchall()
+    return [
+        {
+            "history_id": f"{row['source']}:{row['id']}", "role": "assistant",
+            "content": (
+                f"客服需要您补充信息：{row['content']}。请在订单售后页面提交。"
+                if row["source"] == "question" else row["content"]
+            ),
+            "timestamp": row["timestamp"],
+            f"{row['source']}_id": row["id"],
+            "_sort_key": (row["sort_time"], row["source"], row["id"]),
+        }
+        for row in rows
+    ]
 
 
 def record_refund_decision(

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import time
 import uuid
 from collections import defaultdict, deque
@@ -21,6 +22,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
+from memory.conversation_history import InvalidHistoryCursor, read_history_page
 from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
 from agents.supervisor import (
     close_checkpoint,
@@ -1139,7 +1141,9 @@ async def _prepare_chat(
                 return session_id, {"_completed_graph": {**values, "__interrupt__": interrupted}}, config
             if state.next:
                 return session_id, None, config
-    history = await _session_history(session_id, current_user["id"])
+    history = await _session_history(
+        session_id, current_user["id"], last_n=getattr(short_term_memory, "max_turns", 20)
+    )
     history_messages = []
 
     for message in history:
@@ -1471,6 +1475,26 @@ async def get_history(
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
     history = await _session_history(session_id, current_user["id"])
     return {"session_id": session_id, "messages": history}
+
+
+@app.get("/api/history/{session_id}/messages")
+async def get_history_page(
+    session_id: str,
+    limit: int = Query(30, ge=1, le=100),
+    before: str | None = Query(None, min_length=1, max_length=1024),
+    current_user: dict = Depends(get_current_user),
+):
+    """完整会话原文分页：只读本人的持久化数据，不使用模型热窗口。"""
+    if not user_owns_session(session_id, current_user["id"]):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户")
+    try:
+        return await asyncio.to_thread(
+            read_history_page, mysql_store, session_id, current_user["id"], limit, before
+        )
+    except InvalidHistoryCursor as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (MySQLUnavailableError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="历史记录暂时无法完整读取，请稍后重试") from exc
 
 
 @app.get("/health")
