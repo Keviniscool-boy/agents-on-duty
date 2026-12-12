@@ -105,6 +105,7 @@ from tools.ticket_store import (
     release_ticket,
     read_ticket_page,
     read_ticket_messages_page,
+    read_ticket_actions_page,
 )
 from tracing.otel_config import get_metrics, init_tracer, trace_agent_call
 from tracing.admin_audit import trace_scope, list_events, list_runs
@@ -505,13 +506,13 @@ def _load_ticket_or_404(ticket_id: str) -> dict:
     return ticket
 
 
-def _ticket_message_page(ticket_id, limit, before, after, *, user_id=None, staff=False):
+def _ticket_message_page(ticket_id, limit, before, after, *, user_id=None, staff=False, include_actions=True):
     try:
         ticket = _load_ticket_or_404(ticket_id)
         if not staff and ticket.get("user_id") != user_id:
             raise HTTPException(status_code=403, detail="只能查看自己的工单")
         page = read_ticket_messages_page(ticket_id, limit, before=before, after=after)
-        return {**page, "ticket": ticket, **({"actions": list_ticket_actions(ticket_id)} if staff else {})}
+        return {**page, "ticket": ticket, **({"actions": list_ticket_actions(ticket_id)} if staff and include_actions else {})}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except sqlite3.Error as exc:
@@ -535,9 +536,27 @@ def workbench_ticket_message_page(
     limit: int = Query(30, ge=1, le=100),
     before: int | None = Query(None, ge=1, lt=2**63),
     after: int | None = Query(None, ge=0, lt=2**63),
+    include_actions: bool = True,
     operator: dict = Depends(require_role("agent", "admin")),
 ):
-    return _ticket_message_page(ticket_id, limit, before, after, staff=True)
+    return _ticket_message_page(ticket_id, limit, before, after, staff=True, include_actions=include_actions)
+
+
+@app.get("/api/workbench/tickets/{ticket_id}/actions/page")
+def workbench_ticket_action_page(
+    ticket_id: str,
+    limit: int = Query(30, ge=1, le=100),
+    before: int | None = Query(None, ge=1, lt=2**63),
+    after: int | None = Query(None, ge=0, lt=2**63),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    try:
+        _load_ticket_or_404(ticket_id)
+        return read_ticket_actions_page(ticket_id, limit, before=before, after=after)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="工单处理记录暂不可用，请稍后重试") from exc
 
 
 @app.get("/api/tickets/{ticket_id}")

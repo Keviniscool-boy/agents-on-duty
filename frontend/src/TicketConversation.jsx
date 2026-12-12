@@ -46,7 +46,8 @@ export default function TicketConversation({ ticketId, user, staff = false, refr
   async function read(query) {
     const controller = new AbortController();
     controllers.current.add(controller);
-    try { return await readTicketPage((signal) => api(`${base}/page${query}`, { signal }), controller); }
+    const actionOption = staff ? `${query ? "&" : "?"}include_actions=false` : "";
+    try { return await readTicketPage((signal) => api(`${base}/page${query}${actionOption}`, { signal }), controller); }
     finally { controllers.current.delete(controller); }
   }
 
