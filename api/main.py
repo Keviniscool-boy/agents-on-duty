@@ -5,10 +5,11 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -322,8 +323,10 @@ class ChatResponse(BaseModel):
 LOGIN_WINDOW_SECONDS = 60
 LOGIN_MAX_ATTEMPTS = 5
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
+_login_attempts_lock = threading.Lock()
 _rate_limit_redis = None
 _rate_limit_redis_failed = False
+_rate_limit_redis_lock = threading.Lock()
 
 
 def _get_rate_limit_redis():
@@ -331,21 +334,28 @@ def _get_rate_limit_redis():
     global _rate_limit_redis, _rate_limit_redis_failed
     if _rate_limit_redis is not None or _rate_limit_redis_failed:
         return _rate_limit_redis
-    url = os.getenv("REDIS_URL")
-    if not url:
-        _rate_limit_redis_failed = True
-        return None
-    try:
-        import redis as redis_sync
+    with _rate_limit_redis_lock:
+        if _rate_limit_redis is not None or _rate_limit_redis_failed:
+            return _rate_limit_redis
+        url = os.getenv("REDIS_URL")
+        if not url:
+            _rate_limit_redis_failed = True
+            return None
+        client = None
+        try:
+            import redis as redis_sync
 
-        client = redis_sync.Redis.from_url(
-            redis_url(url),
-            **redis_options(),
-        )
-        client.ping()
-        _rate_limit_redis = client
-    except Exception:
-        _rate_limit_redis_failed = True
+            client = redis_sync.Redis.from_url(
+                redis_url(url),
+                **redis_options(),
+            )
+            client.ping()
+            _rate_limit_redis = client
+        except Exception:
+            _rate_limit_redis_failed = True
+            if client is not None:
+                with suppress(Exception):
+                    client.close()
     return _rate_limit_redis
 
 
@@ -370,16 +380,17 @@ def _check_login_rate_limit(client_ip: str, username: str) -> None:
             pass  # Redis 故障 → 落到进程内兜底
 
     key = f"{client_ip}:{username}"
-    now = time.monotonic()
-    attempts = _login_attempts[key]
-    while attempts and now - attempts[0] > LOGIN_WINDOW_SECONDS:
-        attempts.popleft()
-    if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="登录尝试过于频繁，请稍后再试",
-        )
-    attempts.append(now)
+    with _login_attempts_lock:
+        now = time.monotonic()
+        attempts = _login_attempts[key]
+        while attempts and now - attempts[0] > LOGIN_WINDOW_SECONDS:
+            attempts.popleft()
+        if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="登录尝试过于频繁，请稍后再试",
+            )
+        attempts.append(now)
 
 
 @app.get("/api/tools")
@@ -742,8 +753,8 @@ async def _resume_handoff(refund_id: str, actor_id: str = "") -> dict:
     session_token = uuid.uuid4().hex
     session_locked = False
     try:
-        if graph is None or not user_owns_session(
-            event["session_id"], event["user_id"]
+        if graph is None or not await call_storage(
+            user_owns_session, event["session_id"], event["user_id"]
         ):
             raise RuntimeError("Session unavailable or owner mismatch")
         session_locked = await asyncio.to_thread(
@@ -896,7 +907,7 @@ async def workbench_refund_detail(
             detail={"error": "refund_not_found", "message": "退款申请不存在"},
         )
     session_id = review.get("session_id") or ""
-    if session_id and not user_owns_session(session_id, review["user_id"]):
+    if session_id and not await call_storage(user_owns_session, session_id, review["user_id"]):
         raise HTTPException(
             status_code=409,
             detail={"error": "session_mismatch", "message": "申请关联的会话无效"},
@@ -960,8 +971,8 @@ async def decide_refund(
             detail={"error": "refund_not_found", "message": "退款申请不存在"},
         )
 
-    if review.get("session_id") and not user_owns_session(
-        review["session_id"], review["user_id"]
+    if review.get("session_id") and not await call_storage(
+        user_owns_session, review["session_id"], review["user_id"]
     ):
         raise HTTPException(
             status_code=409,
@@ -1044,7 +1055,7 @@ async def retry_handoff_preparation(
     if (
         review["status"] != "pending_review"
         or not session_id
-        or not user_owns_session(session_id, review["user_id"])
+        or not await call_storage(user_owns_session, session_id, review["user_id"])
     ):
         raise HTTPException(status_code=409, detail="申请没有可恢复的会话")
     if graph is None:
@@ -1216,13 +1227,13 @@ async def _prepare_chat(
     session_id = request.session_id or str(uuid.uuid4())
     if (
         request.session_id
-        and session_exists(session_id)
-        and not user_owns_session(session_id, current_user["id"])
+        and await call_storage(session_exists, session_id)
+        and not await call_storage(user_owns_session, session_id, current_user["id"])
     ):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
-    save_session_owner(session_id, current_user["id"])
+    await call_storage(save_session_owner, session_id, current_user["id"])
     # INSERT OR IGNORE 不会覆盖他人归属；重复校验兜住检查与保存之间的并发窗口。
-    if not user_owns_session(session_id, current_user["id"]):
+    if not await call_storage(user_owns_session, session_id, current_user["id"]):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
     config = {"configurable": {"thread_id": session_id}}
     saved = None
@@ -1660,7 +1671,7 @@ async def get_history(
     session_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    if not user_owns_session(session_id, current_user["id"]):
+    if not await call_storage(user_owns_session, session_id, current_user["id"]):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
     history = await _session_history(session_id, current_user["id"])
     return {"session_id": session_id, "messages": history}
@@ -1674,7 +1685,7 @@ async def get_history_page(
     current_user: dict = Depends(get_current_user),
 ):
     """完整会话原文分页：只读本人的持久化数据，不使用模型热窗口。"""
-    if not user_owns_session(session_id, current_user["id"]):
+    if not await call_storage(user_owns_session, session_id, current_user["id"]):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
     try:
         return await asyncio.to_thread(
@@ -1708,7 +1719,7 @@ async def health_check():
 @app.get("/api/sessions")
 async def get_sessions(current_user: dict = Depends(get_current_user)):
     """返回当前用户自己的会话列表。"""
-    sessions = list_user_sessions(current_user["id"])
+    sessions = await call_storage(list_user_sessions, current_user["id"])
     result = []
     for session in sessions:
         history = await short_term_memory.get_history(
@@ -1727,7 +1738,7 @@ async def get_agent_metrics(operator: dict = Depends(require_role("agent", "admi
 
 
 @app.post("/api/auth/register", response_model=AuthResponse, status_code=201)
-async def register(request: AuthRequest, response: Response):
+def register(request: AuthRequest, response: Response):
     username = request.username.strip()
     if len(username) < 3 or len(request.password) < 6:
         raise HTTPException(
@@ -1755,7 +1766,7 @@ def _extract_bearer_token(request: Request) -> str:
 
 
 @app.post("/api/auth/logout")
-async def logout(request: Request, response: Response):
+def logout(request: Request, response: Response):
     """吊销当前令牌并清除 Cookie，避免登出后令牌继续可用。
 
     支持两种携带方式：Authorization: Bearer（评测脚本/CLI）与
@@ -1789,7 +1800,7 @@ async def logout(request: Request, response: Response):
 
 
 @app.post("/api/auth/login", response_model=AuthResponse)
-async def login(request: AuthRequest, http_request: Request, response: Response):
+def login(request: AuthRequest, http_request: Request, response: Response):
     _check_login_rate_limit(http_request.client.host, request.username.strip())
     row = get_user_by_username(request.username.strip())
     if row is None or not verify_password(request.password, row["password_hash"]):

@@ -7,6 +7,7 @@ import time
 
 from tracing.admin_audit import current_trace, record_event
 from tracing.otel_config import get_metrics
+from storage.async_io import call_storage
 
 
 class TracedChatModel:
@@ -37,7 +38,8 @@ class TracedChatModel:
                 self._model_name, duration_ms, outcome == "success"
             )
             if context:
-                record_event(
+                await call_storage(
+                    record_event,
                     kind="model",
                     action=self._model_name,
                     outcome=outcome,

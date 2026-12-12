@@ -11,6 +11,7 @@ from mcp_tools.order_server import server as local_mcp_server
 from tools.order import order_query
 from tools.ticket import ticket_create
 from storage.after_sales import apply_refund, list_orders
+from storage.async_io import call_storage
 from tracing.otel_config import trace_agent_call
 
 
@@ -99,7 +100,7 @@ class TicketHandlerAgent:
             # AttributeError：测试/降级场景 mcp_client 不可用，直接走本地工具。
             fallback_used = True
             error_type = "mcp_unavailable"
-            result = await asyncio.to_thread(
+            result = await call_storage(
                 self._local_tool, "ticket_create", arguments
             )
         else:
@@ -111,7 +112,8 @@ class TicketHandlerAgent:
 
         audit_context = current_trace()
         if audit_context:
-            record_event(
+            await call_storage(
+                record_event,
                 kind="tool",
                 action="ticket_create",
                 outcome="fallback" if fallback_used else "success",
@@ -396,7 +398,7 @@ class TicketHandlerAgent:
             retry_count = 0
             try:
                 if use_local:
-                    result = await asyncio.to_thread(
+                    result = await call_storage(
                         self._local_tool, tool_name, tool_arguments
                     )
                 else:
@@ -407,13 +409,13 @@ class TicketHandlerAgent:
             except TimeoutError as error:
                 error_type = "timeout"
                 fallback_used = True
-                result = await asyncio.to_thread(
+                result = await call_storage(
                     self._local_tool, tool_name, tool_arguments
                 )
             except (ConnectionError, RuntimeError) as error:
                 error_type = "mcp_error"
                 fallback_used = True
-                result = await asyncio.to_thread(
+                result = await call_storage(
                     self._local_tool, tool_name, tool_arguments
                 )
 
@@ -421,7 +423,8 @@ class TicketHandlerAgent:
 
             audit_context = current_trace()
             if audit_context:
-                record_event(
+                await call_storage(
+                    record_event,
                     kind="tool",
                     action=tool_name,
                     outcome="fallback" if fallback_used else "success",
