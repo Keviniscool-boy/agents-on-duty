@@ -45,7 +45,9 @@ def test_short_term_uses_configured_redis_and_persists_messages(
 
     asyncio.run(exercise())
 
-    factory.assert_called_once_with(expected_url, decode_responses=True)
+    factory.assert_called_once()
+    assert factory.call_args.args == (expected_url,)
+    assert factory.call_args.kwargs["decode_responses"] is True
     client.rpush.assert_awaited_once()
     key, message_json = client.rpush.await_args.args
     assert key == "smartcs:short_term:config-test"
