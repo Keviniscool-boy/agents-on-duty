@@ -5,6 +5,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from storage.async_io import call_storage
+
 try:
     from opentelemetry import trace
     from opentelemetry.sdk.resources import Resource
@@ -227,7 +229,8 @@ def trace_agent_call(agent_name: str) -> Callable:
                     raise
                 finally:
                     if context:
-                        record_event(
+                        await call_storage(
+                            record_event,
                             kind="compliance"
                             if agent_name == "compliance_process"
                             else "node",

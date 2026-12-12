@@ -8,6 +8,7 @@ from mcp.server.mcpserver import MCPServer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from storage.after_sales import apply_refund, get_order, list_orders
+from storage.async_io import call_storage
 
 from tools.ticket_store import create_or_get_ticket
 
@@ -26,12 +27,12 @@ async def order_query(
     user_id: str = "",
     request_id: str = "",
 ) -> dict:
-    return await asyncio.to_thread(get_order, user_id, order_id)
+    return await call_storage(get_order, user_id, order_id)
 
 
 @server.tool(name="order_list", description="列出当前用户的演示订单")
 async def order_list(user_id: str = "", request_id: str = "") -> dict:
-    return {"orders": await asyncio.to_thread(list_orders, user_id)}
+    return {"orders": await call_storage(list_orders, user_id)}
 
 
 @server.tool(
@@ -48,7 +49,7 @@ async def refund_apply(
     session_id: str = "",
 ) -> dict:
     """仅当能明确区分时才标注售后类型：无理由退货或商品质量问题。"""
-    return await asyncio.to_thread(
+    return await call_storage(
         apply_refund,
         user_id,
         order_id,
@@ -90,7 +91,8 @@ async def ticket_create(
     session_id: str = "",
     username: str = "",
 ) -> dict:
-    return create_or_get_ticket(
+    return await call_storage(
+        create_or_get_ticket,
         title=title,
         description=description,
         priority=priority,
@@ -125,6 +127,4 @@ async def risk_check(
 
 
 if __name__ == "__main__":
-    import asyncio
-
     asyncio.run(server.run_stdio_async())
