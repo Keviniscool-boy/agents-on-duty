@@ -177,11 +177,12 @@ def test_a1_redis_down_still_reads_data(fake_mysql, fake_redis_ok, monkeypatch):
 # ---------------- A2：SQL 执行期异常入兜底 ----------------
 
 
-def test_a2_runtime_sql_error_converted_to_unavailable():
+def test_a2_runtime_sql_error_converted_to_unavailable(monkeypatch):
     """A2 反转：连接建立后的 SQL 执行错误转为 MySQLUnavailableError。"""
     store = MySQLStore()
-    store._conn = mock.Mock()
-    store._conn.cursor.return_value.execute.side_effect = pymysql.err.OperationalError(
+    connection = mock.MagicMock()
+    monkeypatch.setattr(pymysql, "connect", lambda **kwargs: connection)
+    connection.cursor.return_value.__enter__.return_value.execute.side_effect = pymysql.err.OperationalError(
         1213, "Deadlock found"
     )
     with pytest.raises(MySQLUnavailableError):

@@ -24,8 +24,7 @@ def archive(tmp_path, monkeypatch):
     finally:
         api_main.app.dependency_overrides.pop(get_current_user, None)
         store.clear_messages(session)
-        if store._conn is not None:
-            store._conn.close()
+        store.close()
 
 
 def test_user_can_page_through_more_than_twenty_original_messages(archive, monkeypatch):

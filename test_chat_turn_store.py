@@ -22,8 +22,7 @@ def durable_store():
         yield store, session
     finally:
         store.clear_messages(session)
-        if store._conn is not None:
-            store._conn.close()
+        store.close()
 
 
 def test_accept_complete_and_replay_do_not_duplicate_messages(durable_store):

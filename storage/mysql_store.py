@@ -8,8 +8,8 @@ MySQL 连不上则拒绝启动。
 - 本层所有公开方法的**任何**异常（连接失败、ping 失败、SQL 执行错误）
   都统一转换为 MySQLUnavailableError，调用方据此进入下一级兜底，
   运行时 SQL 错误不会穿透成 500（A2）。
-- 连接建立、重试、置空都在 RLock 内完成（A9）；连接失败做有限
-  指数退避重试（A10）。
+- 每个操作独占一个连接租约；池上限 4，无溢出，取连接最多等 0.5 秒。
+  熔断状态更新有锁，连接建立/SQL 执行不持有全局锁；连接失败有限重试。
 - save_working_context 为**整体覆盖**语义，调用方负责先读后合并；
   不用 JSON_MERGE_PATCH，避免 null 值静默删键（A5）。
 - 跨进程的读-改-写通过 merge_working_context 原子完成
@@ -23,11 +23,12 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
 import pymysql
+from sqlalchemy.pool import QueuePool
 
 from storage.history_order import history_timestamp
 from storage.network_policy import MYSQL_IO_SECONDS
@@ -48,14 +49,20 @@ _MERGE_RETRY_BACKOFF = (0.1, 0.2)
 # 熔断冷却（A10 的代价控制）：连接失败后 2 秒内的调用快速失败，
 # 避免持续宕机时每个操作都重复支付重试成本。
 _CONNECT_COOLDOWN_SECONDS = 2.0
+_POOL_SIZE = 4
+_POOL_WAIT_SECONDS = 0.5
 
 
 class MySQLStore:
     def __init__(self):
-        self._conn: pymysql.Connection | None = None
-        # RLock：_get_conn 在方法已持有 _lock 时再次加锁（A9）。
-        self._lock = threading.RLock()
+        self._connect_lock = threading.Lock()
         self._connect_cooldown_until = 0.0
+        self._pool = QueuePool(
+            self._create_connection,
+            pool_size=_POOL_SIZE,
+            max_overflow=0,
+            timeout=_POOL_WAIT_SECONDS,
+        )
 
     @staticmethod
     def _config() -> dict[str, Any]:
@@ -72,67 +79,78 @@ class MySQLStore:
             "write_timeout": MYSQL_IO_SECONDS,
         }
 
-    def _get_conn(self) -> pymysql.Connection:
-        """懒连接；失效自动重连；连接失败有限退避重试（A9/A10）。
-
-        必须在持有 self._lock 的前提下调用（公开方法统一经 _cursor）。
-        最近一次连接失败仍在冷却窗口内时快速失败，不做重试。
-        """
-        if self._conn is not None:
-            try:
-                self._conn.ping(reconnect=True)
-                return self._conn
-            except Exception:
-                self._conn = None  # 连接已坏，走下方重建（含重试）
-
-        now = time.monotonic()
-        if now < self._connect_cooldown_until:
-            raise MySQLUnavailableError("MySQL connect cooldown (recent failure)")
-
+    def _create_connection(self) -> pymysql.Connection:
+        """Pool creator: bound retries and protect cooldown state without serializing I/O."""
+        with self._connect_lock:
+            if time.monotonic() < self._connect_cooldown_until:
+                raise MySQLUnavailableError("MySQL connect cooldown (recent failure)")
         last_exc: Exception | None = None
         for attempt in range(_CONNECT_ATTEMPTS):
             try:
-                self._conn = pymysql.connect(**self._config())
-                self._connect_cooldown_until = 0.0
-                return self._conn
+                connection = pymysql.connect(**self._config())
+                with self._connect_lock:
+                    self._connect_cooldown_until = 0.0
+                return connection
             except Exception as exc:
                 last_exc = exc
                 if attempt < _CONNECT_ATTEMPTS - 1:
-                    time.sleep(
-                        _CONNECT_BACKOFF_SECONDS[
-                            min(attempt, len(_CONNECT_BACKOFF_SECONDS) - 1)
-                        ]
-                    )
-        self._connect_cooldown_until = time.monotonic() + _CONNECT_COOLDOWN_SECONDS
+                    time.sleep(_CONNECT_BACKOFF_SECONDS[min(
+                        attempt, len(_CONNECT_BACKOFF_SECONDS) - 1
+                    )])
+        with self._connect_lock:
+            self._connect_cooldown_until = time.monotonic() + _CONNECT_COOLDOWN_SECONDS
         raise MySQLUnavailableError(
             f"Cannot connect to MySQL after {_CONNECT_ATTEMPTS} attempts: {last_exc}"
         ) from last_exc
+
+    def _get_conn(self):
+        """Checkout a lease; discard stale connections before any business SQL executes."""
+        for attempt in range(2):
+            connection = None
+            try:
+                connection = self._pool.connect()
+                # Never reconnect inside a transaction or silently replay a statement.
+                connection.ping(reconnect=False)
+                return connection
+            except Exception as exc:
+                if connection is not None:
+                    connection.invalidate(exc)
+                    connection.close()
+                    if attempt == 0:
+                        continue
+                raise MySQLUnavailableError(f"MySQL checkout failed: {exc}") from exc
+
+    @contextmanager
+    def _connection(self):
+        connection = self._get_conn()
+        try:
+            yield connection
+        except BaseException as exc:
+            # Discard uncertain transaction state; never affect another request's lease.
+            connection.invalidate(exc)
+            raise
+        finally:
+            connection.close()
+
+    def close(self) -> None:
+        """Dispose idle connections after request draining; subsequent startup may reopen."""
+        self._pool.dispose()
 
     @contextmanager
     def _cursor(self) -> Iterator[pymysql.cursors.Cursor]:
         """统一的游标生命周期 + 异常转换（A2 的核心）。
 
         连接阶段与语句执行阶段的任何异常都转为 MySQLUnavailableError，
-        执行期异常同时置空连接，下次调用重建。
+        执行期异常丢弃本次连接，下次租约重新取得可用连接。
         """
-        with self._lock:
-            try:
-                conn = self._get_conn()
-                cursor = conn.cursor()
-            except MySQLUnavailableError:
-                raise
-            except Exception as exc:
-                self._conn = None
-                raise MySQLUnavailableError(f"MySQL access failed: {exc}") from exc
-            try:
-                yield cursor
-            except MySQLUnavailableError:
-                raise
-            except Exception as exc:
-                self._conn = None
-                raise MySQLUnavailableError(f"MySQL operation failed: {exc}") from exc
-            finally:
-                cursor.close()
+        try:
+            with self._connection() as connection:
+                with connection.cursor() as cursor:
+                    yield cursor
+        except MySQLUnavailableError:
+            raise
+        except Exception as exc:
+            raise MySQLUnavailableError(f"MySQL operation failed: {exc}") from exc
 
     def self_check(self) -> None:
         """启动自检：连不上 MySQL 直接抛错，由调用方终止启动。
@@ -146,7 +164,8 @@ class MySQLStore:
         """
         last_exc: Exception | None = None
         for attempt in range(3):
-            self._connect_cooldown_until = 0.0
+            with self._connect_lock:
+                self._connect_cooldown_until = 0.0
             try:
                 with self._cursor() as cursor:
                     cursor.execute("SELECT 1")
@@ -283,12 +302,9 @@ class MySQLStore:
                         ]
                     )
                 else:
-                    self._conn = None
                     raise MySQLUnavailableError(f"MySQL merge failed: {exc}") from exc
             except Exception as exc:
-                self._conn = None
                 raise MySQLUnavailableError(f"MySQL merge failed: {exc}") from exc
-        self._conn = None
         raise MySQLUnavailableError(
             f"MySQL merge failed after {_MERGE_RETRY_ATTEMPTS} attempts: {last_exc}"
         ) from last_exc
@@ -299,11 +315,7 @@ class MySQLStore:
         user_id: str,
         data: dict[str, Any],
     ) -> dict[str, Any]:
-        with self._lock:
-            try:
-                conn = self._get_conn()
-            except MySQLUnavailableError:
-                raise
+        with self._connection() as conn:
             try:
                 conn.begin()
                 with conn.cursor() as cursor:
@@ -336,7 +348,7 @@ class MySQLStore:
                 return merged
             except pymysql.err.OperationalError as exc:
                 if exc.args and exc.args[0] in _LOCK_RETRYABLE_ERRORS:
-                    # 死锁/锁超时：回滚并交给上层重试，连接仍可用。
+                    # 回滚后交给上层重试；租约退出仍丢弃连接，避免复用不确定状态。
                     try:
                         conn.rollback()
                     except Exception:  # noqa: BLE001
@@ -346,14 +358,12 @@ class MySQLStore:
                     conn.rollback()
                 except Exception:  # noqa: BLE001
                     pass
-                self._conn = None
                 raise MySQLUnavailableError(f"MySQL merge failed: {exc}") from exc
             except Exception as exc:
                 try:
                     conn.rollback()
                 except Exception:  # noqa: BLE001
                     pass
-                self._conn = None
                 raise MySQLUnavailableError(f"MySQL merge failed: {exc}") from exc
 
     def load_working_context(self, session_id: str) -> dict[str, Any]:
@@ -430,13 +440,14 @@ class MySQLStore:
     @contextmanager
     def _transaction_cursor(self):
         with self._cursor() as cursor:
-            connection = self._get_conn()
+            connection = cursor.connection
             connection.begin()
             try:
                 yield cursor
                 connection.commit()
             except BaseException:
-                connection.rollback()
+                with suppress(Exception):
+                    connection.rollback()
                 raise
 
     def get_chat_turn(self, session_id: str, user_id: str, message_id: str):
