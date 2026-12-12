@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from tracing.otel_config import compliance_violation_codes, trace_agent_call
+from memory.model_context import ContextBudgetExceeded
 
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,9 @@ class ComplianceCheckerAgent:
                 self.llm.ainvoke(messages),
                 timeout=COMPLIANCE_LLM_TIMEOUT_SECONDS,
             )
+        except ContextBudgetExceeded:
+            # 必要审查上下文不完整时不可按普通网络故障降级放行。
+            raise
         except asyncio.TimeoutError:
             logger.warning(
                 "合规模型检查超时（%.1fs），按规则检查结果继续",

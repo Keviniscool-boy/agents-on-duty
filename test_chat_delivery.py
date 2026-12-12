@@ -82,6 +82,89 @@ def result():
 
 
 @pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_context_budget_failure_is_explicit_and_original_message_remains_retryable(delivery, endpoint):
+    import json
+    from memory.model_context import ContextBudgetExceeded, CONTEXT_LIMIT_MESSAGE
+    turns, graph, client = delivery
+    graph.ainvoke = AsyncMock(side_effect=ContextBudgetExceeded(CONTEXT_LIMIT_MESSAGE))
+    async def stream(*args, **kwargs):
+        raise ContextBudgetExceeded(CONTEXT_LIMIT_MESSAGE)
+        yield
+    graph.astream = stream
+    response = client.post(endpoint, json={"message": "original business request", "session_id": "budget-error", "message_id": "budget-1"})
+    if endpoint.endswith("/stream"):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert response.status_code == 200
+        assert events[-1] == {"event": "error", "code": "context_budget_exceeded", "message": CONTEXT_LIMIT_MESSAGE}
+        assert not any(e["event"] == "final" for e in events)
+    else:
+        assert response.status_code == 413 and response.json()["detail"] == CONTEXT_LIMIT_MESSAGE
+    assert len(turns.messages) == 1 and turns.messages[0]["content"] == "original business request"
+    assert turns.turns[("budget-error", "u1", "budget-1")]["status"] == "failed"
+
+
+def test_reference_survives_history_window_and_checkpoint_restarts_then_queries_real_order(delivery, monkeypatch, tmp_path):
+    import json
+    import re
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from agents.supervisor import create_supervisor_graph
+    from storage.after_sales import list_orders
+    from memory.model_context import ContextPolicy, estimate_input
+
+    monkeypatch.setenv("AFTER_SALES_DB_PATH", str(tmp_path / "orders.sqlite3"))
+    monkeypatch.setenv("MODEL_CONTEXT_TOKENS", "12000")
+    monkeypatch.setenv("MODEL_MAX_OUTPUT_TOKENS", "1024")
+    monkeypatch.setenv("MODEL_CONTEXT_SAFETY_TOKENS", "512")
+    order = list_orders("u1")[0]["order_id"]
+    turns, _, _ = delivery
+    calls = []
+
+    class ScriptedModel:
+        def __init__(self, tools=None):
+            self.tools = tools or []
+        def bind_tools(self, tools, **kwargs):
+            return ScriptedModel(tools)
+        async def ainvoke(self, messages):
+            calls.append((messages, self.tools))
+            if "只能返回以下三个标签" in messages[0].content:
+                return AIMessage(content="ticket_handler")
+            if "Assistant answer:\n" in messages[-1].content:
+                return AIMessage(content=json.dumps({"passed": True, "risk_level": "low"}))
+            if isinstance(messages[-1], ToolMessage):
+                return AIMessage(content="已经查询订单，请以本次系统结果为准。")
+            user_text = next(m.content for m in reversed(messages) if isinstance(m, HumanMessage))
+            match = re.search(r"DEMO-[A-Za-z0-9_-]+", user_text)
+            if not match:
+                hint = next(m for m in messages if m.name == "conversation_reference")
+                match = re.search(r"DEMO-[A-Za-z0-9_-]+", hint.content)
+            return AIMessage(content="", tool_calls=[{"name": "order_query", "args": {"order_id": match.group()}, "id": f"call-{len(calls)}"}])
+
+    memory = SimpleNamespace(get_context=lambda *_: {"last_response": "huge untrusted working text" * 20000}, update=lambda *a, **k: None)
+    database = str(tmp_path / "context-checkpoints.sqlite3")
+    user = {"id": "u1", "username": "test"}
+    async def send(index, text):
+        # 每次都关闭并重建 SQLite checkpointer，证明不是进程中碰巧留存。
+        async with AsyncSqliteSaver.from_conn_string(database) as saver:
+            graph = create_supervisor_graph(ScriptedModel(), None, memory, None, saver)
+            monkeypatch.setattr(api_main, "graph", graph)
+            return await api_main._chat_locked(api_main.ChatRequest(message=text, session_id="long-budget", message_id=f"long-{index}"), user)
+
+    async def exercise():
+        await send(0, f"查询订单 {order}")
+        for i in range(1, 14):
+            await send(i, "写一段小说" + "长对话原文" * 600)
+        response = await send(14, "刚才那个订单的物流进度")
+        assert response.order_cards[0]["order_id"] == order
+    asyncio.run(exercise())
+    assert len(turns.messages) == 30 and order in turns.messages[0]["content"]
+    assert all(order not in m["content"] for m in turns.messages[-20:-1])
+    assert any(any(m.name == "conversation_reference" and order in m.content for m in messages) for messages, _ in calls)
+    assert all(estimate_input(messages, tools) <= ContextPolicy.from_env().input_tokens for messages, tools in calls)
+    assert all("huge untrusted working text" not in str(messages) for messages, _ in calls)
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
 @pytest.mark.parametrize("rewrite_passes", [True, False])
 def test_real_graph_delivers_only_reviewed_text(delivery, monkeypatch, endpoint, rewrite_passes):
     """真实图 → 同步/SSE → 持久化：不能在检查后再拼回敏感引用。"""

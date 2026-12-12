@@ -23,6 +23,10 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from memory.conversation_history import InvalidHistoryCursor, read_history_page
+from memory.model_context import (
+    CONTEXT_LIMIT_MESSAGE, ContextBudgetExceeded, ContextPolicy,
+    reference_message, update_reference_memory,
+)
 from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
 from agents.supervisor import (
     close_checkpoint,
@@ -120,6 +124,7 @@ async def lifespan(app: FastAPI):
 
     # 安全自检（B1）：JWT 密钥缺失直接拒绝启动，禁止使用默认密钥。
     assert_jwt_configured()
+    context_policy = ContextPolicy.from_env()
 
     # MySQL 是兜底存储，启动自检失败则拒绝启动。
     mysql_store.self_check()
@@ -136,6 +141,7 @@ async def lifespan(app: FastAPI):
             openai_api_key=os.getenv("OPENAI_API_KEY"),
             base_url=os.getenv("OPENAI_BASE_URL"),
             temperature=0,
+            **context_policy.output_options,
         ),
         os.getenv("MODEL_NAME", "") or "chat",
     )
@@ -244,7 +250,7 @@ class AuthResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=16000)
     user_id: str = "anonymous"
     session_id: str | None = None
     message_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
@@ -1253,9 +1259,20 @@ async def _prepare_chat(
         if request.message_id and message.get("message_id") == request.message_id:
             continue
         if message["role"] == "user":
-            history_messages.append(HumanMessage(content=message["content"]))
+            history_messages.append(HumanMessage(content=message["content"], id=message.get("message_id"),
+                                                 response_metadata={"source_timestamp": message.get("timestamp")}))
         elif message["role"] == "assistant":
             history_messages.append(AIMessage(content=message["content"]))
+
+    previous = getattr(state, "values", {}) or {}
+    current_message = HumanMessage(content=request.message, id=request.message_id)
+    references = update_reference_memory(
+        previous.get("reference_memory", {}), [*history_messages, current_message],
+        (previous.get("sub_results") or {}).get("ticket_handler_tool_results", []),
+        current_user["id"], session_id,
+        tool_observed_at=previous.get("turn_started_at", 0),
+    )
+    hint = reference_message(references)
 
     initial_state = {
         # History is rebuilt for each new turn. Replace checkpoint messages so
@@ -1263,12 +1280,15 @@ async def _prepare_chat(
         "messages": [
             RemoveMessage(id=REMOVE_ALL_MESSAGES),
             *history_messages,
-            HumanMessage(content=request.message),
+            *([hint] if hint else []),
+            current_message,
         ],
         "user_id": current_user["id"],
         "username": current_user.get("username", ""),
         "session_id": session_id,
         "client_message_id": request.message_id or "",
+        "reference_memory": references,
+        "turn_started_at": time.time(),
         "intent": "",
         "current_agent": "",
         "final_response": "",
@@ -1410,6 +1430,9 @@ async def _chat_locked(request: ChatRequest, current_user: dict):
         return await _finalize_chat(
             session_id, current_user["id"], request.message, result, request.message_id
         )
+    except ContextBudgetExceeded as exc:
+        await _mark_chat_failed(request, current_user["id"])
+        raise HTTPException(status_code=413, detail=CONTEXT_LIMIT_MESSAGE) from exc
     except asyncio.CancelledError:
         await _mark_chat_failed(request, current_user["id"])
         raise
@@ -1495,6 +1518,9 @@ async def chat_stream(
                             "message": NODE_STATUS.get(node_name, node_name),
                         }
                     )
+        except ContextBudgetExceeded:
+            yield _sse({"event": "error", "code": "context_budget_exceeded", "message": CONTEXT_LIMIT_MESSAGE})
+            return
         except Exception:
             yield _sse({"event": "error", "message": "Agent 处理失败，请稍后重试"})
             return

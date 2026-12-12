@@ -14,6 +14,7 @@ from agents.synthesizer import SynthesizerAgent
 from agents.ticket_handler import TicketHandlerAgent
 from memory.long_term import LongTermMemory
 from memory.working_memory import WorkingMemory
+from memory.model_context import BudgetedChatModel
 from mcp_client.client import MCPClient
 from tracing.otel_config import trace_agent_call
 
@@ -27,6 +28,8 @@ class AgentState(TypedDict):
     username: str
     session_id: str
     client_message_id: str
+    reference_memory: dict[str, Any]
+    turn_started_at: float
     final_response: str
     intent: str
     current_agent: str
@@ -147,7 +150,10 @@ class SupervisorNode:
     @trace_agent_call("supervisor")
     async def route_decision(self, state: AgentState) -> dict[str, str]:
         session_id = state["session_id"]
-        context = self.working_memory.get_context(session_id)
+        stored_context = self.working_memory.get_context(session_id)
+        # 路由只需要固定标签，不把旧回答、自由文本或大段工具结果塞进系统指令。
+        context = {key: stored_context[key] for key in ("last_intent", "current_agent")
+                   if isinstance(stored_context.get(key), str) and stored_context[key] in ALLOWED_INTENTS}
         # R2：空消息列表防御——直接走 fallback，不调 LLM。
         if not state.get("messages"):
             return {
@@ -365,6 +371,8 @@ def create_supervisor_graph(
     checkpointer=None,
 ):
     """创建完整的客服 Agent Graph。checkpointer 缺省用进程内 MemorySaver。"""
+    if not isinstance(llm, BudgetedChatModel):
+        llm = BudgetedChatModel(llm)
     supervisor = SupervisorNode(llm, working_memory)
     knowledge_agent = KnowledgeRAGAgent(llm, long_term_memory)
     ticket_agent = TicketHandlerAgent(llm, mcp_client)
