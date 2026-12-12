@@ -205,6 +205,7 @@ def test_user_sees_status_after_agent_update(api):
     before = client.get("/api/tickets", headers={"X-Test-User": "user-a"}).json()
     assert before["tickets"][0]["status"] == "pending"
 
+    update_ticket_status(created["ticket_id"], "processing", "agent-1", "客服小张")
     updated = update_ticket_status(
         created["ticket_id"], "resolved", "agent-1", "客服小张"
     )

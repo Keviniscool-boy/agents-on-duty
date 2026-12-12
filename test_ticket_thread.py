@@ -3,7 +3,7 @@
 权限矩阵：
   用户        → 读/写自己的工单对话；他人的工单 403；不存在的工单 404
   未认证      → 401
-  客服/管理员 → 读/写任意工单对话
+  客服/管理员 → 查看任意工单，认领后回复
 消息内容 1-2000 字校验；空工单返回空列表。
 """
 
@@ -61,7 +61,8 @@ def test_user_reads_and_replies_own_ticket(api):
     from tools.ticket_store import add_ticket_message
 
     created = _seed_ticket()
-    add_ticket_message(created["ticket_id"], "agent", "您好，问题已收到。", "客服小张")
+    ticket_store.update_ticket_status(created["ticket_id"], "processing", "staff", "客服小张")
+    add_ticket_message(created["ticket_id"], "agent", "您好，问题已收到。", "客服小张", operator_id="staff")
 
     client = TestClient(api)
     detail = client.get(
@@ -133,8 +134,8 @@ def test_unauthenticated_rejected(isolated_tickets, monkeypatch, tmp_path):
     )
 
 
-def test_agent_reads_and_replies_any_ticket(api):
-    """客服可读任意工单对话并回复（工作台职责）。"""
+def test_agent_reads_any_ticket_and_replies_after_claiming(api):
+    """客服可读工单，认领后才能回复。"""
     from tools.ticket_store import list_ticket_messages
 
     created = _seed_ticket()
@@ -146,6 +147,11 @@ def test_agent_reads_and_replies_any_ticket(api):
     )
     assert thread.status_code == 200
     assert thread.json()["messages"] == []
+
+    assert client.post(
+        f"/api/workbench/tickets/{created['ticket_id']}/claim",
+        headers={"X-Test-Role": "agent"},
+    ).status_code == 200
 
     reply = client.post(
         f"/api/workbench/tickets/{created['ticket_id']}/messages",

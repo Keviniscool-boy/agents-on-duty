@@ -84,12 +84,15 @@ from storage.after_sales import (
     record_refund_decision,
 )
 from tools.ticket_store import (
+    TicketConflict,
     add_ticket_message,
     get_ticket,
     list_ticket_messages,
+    list_ticket_actions,
     list_tickets,
     list_user_tickets,
     update_ticket_status,
+    release_ticket,
 )
 from tracing.otel_config import get_metrics, init_tracer, trace_agent_call
 from tracing.admin_audit import trace_scope, list_events, list_runs
@@ -466,6 +469,8 @@ def user_ticket_reply(
             request.content,
             current_user.get("username", ""),
         )
+    except TicketConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": message}
@@ -477,8 +482,8 @@ def workbench_ticket_messages(
     operator: dict = Depends(require_role("agent", "admin")),
 ):
     """客服读取任意工单对话。"""
-    _load_ticket_or_404(ticket_id)
-    return {"messages": list_ticket_messages(ticket_id)}
+    ticket = _load_ticket_or_404(ticket_id)
+    return {"ticket": ticket, "messages": list_ticket_messages(ticket_id), "actions": list_ticket_actions(ticket_id)}
 
 
 @app.post("/api/workbench/tickets/{ticket_id}/messages")
@@ -495,7 +500,10 @@ def workbench_ticket_reply(
             "agent",
             request.content,
             operator.get("username", ""),
+            operator_id=operator["id"],
         )
+    except TicketConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": message}
@@ -731,12 +739,32 @@ def workbench_ticket_status(
 ):
     if request.status not in {"processing", "resolved"}:
         raise HTTPException(status_code=400, detail="工单状态只能改为处理中或已解决")
-    ticket = update_ticket_status(
-        ticket_id,
-        request.status,
-        operator["id"],
-        operator["username"],
-    )
+    try:
+        ticket = update_ticket_status(ticket_id, request.status, operator["id"], operator["username"])
+    except TicketConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    return {"ticket": ticket}
+
+
+@app.post("/api/workbench/tickets/{ticket_id}/claim")
+def workbench_ticket_claim(
+    ticket_id: str,
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    return workbench_ticket_status(ticket_id, TicketStatusRequest(status="processing"), operator)
+
+
+@app.post("/api/workbench/tickets/{ticket_id}/release")
+def workbench_ticket_release(
+    ticket_id: str,
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    try:
+        ticket = release_ticket(ticket_id, operator["id"], operator["username"], is_admin=operator["role"] == "admin")
+    except TicketConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if ticket is None:
         raise HTTPException(status_code=404, detail="工单不存在")
     return {"ticket": ticket}

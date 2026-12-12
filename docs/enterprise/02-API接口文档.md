@@ -96,21 +96,29 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | GET | `/api/tickets` | 登录 | **仅本人的**工单；`?limit≤100&offset≥0`；稳定排序（创建时间倒序）；返回 `{"tickets":[...], "total":n}` |
-| GET | `/api/workbench/tickets` | agent/admin | 工作台队列（全量，`?status=` 过滤） |
-| POST | `/api/workbench/tickets/{id}/status` | agent/admin | 状态只能改为 `processing` / `resolved`；记录操作者 |
+| GET | `/api/workbench/tickets` | agent/admin | 工作台队列，最多 200 条；`?status=` 过滤 |
+| POST | `/api/workbench/tickets/{id}/claim` | agent/admin | 原子认领；并发只有一名客服成功，同一负责人重复认领幂等 |
+| POST | `/api/workbench/tickets/{id}/release` | 负责人/admin | 释放回待认领；管理员可释放他人的工单，不隐式抢单 |
+| POST | `/api/workbench/tickets/{id}/status` | agent/admin | `processing` 等价认领；`resolved` 仅当前负责人可执行，已解决不可重新认领 |
 
 工单字段：`ticket_id / title / description / status(pending|processing|resolved|…) / category / priority / user_id / username / session_id / created_at / handled_by / handled_by_id / updated_at`。
+
+新增 `assigned_to_id / assigned_to / claimed_at` 表示当前负责人；`handled_by` 表示最近状态操作人，不代表释放后的负责人。旧版处理中工单沿用原 `handled_by_id`，缺少原负责人时允许认领补齐。
+
+状态流转：待处理 → 认领后处理中 → 已解决；处理中可释放回待处理。非负责人操作、未认领结单、已结单回复返回 409，不存在返回 404。状态与认领/释放/结单记录在 SQLite 同一事务提交；回复的负责人检查与插入消息也在同一写事务。管理员回复与结单同样须先认领。
 
 ### 工单对话（转人工闭环的沟通通道）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/tickets/{id}` | 登录（工单归属人） | 工单详情 + 全部对话（403 非本人 / 404 不存在） |
-| POST | `/api/tickets/{id}/messages` | 登录（工单归属人） | 用户追问/补充，`{content}` 1-2000 字 |
-| GET | `/api/workbench/tickets/{id}/messages` | agent/admin | 客服读取任意工单对话 |
-| POST | `/api/workbench/tickets/{id}/messages` | agent/admin | 客服回复；用户在"我的工单"可见 |
+| GET | `/api/tickets/{id}` | 登录（工单归属人） | 工单详情 + 最近 100 条对话（403 非本人 / 404 不存在） |
+| POST | `/api/tickets/{id}/messages` | 登录（工单归属人） | 未结单时用户追问/补充，`{content}` 1-2000 字；已解决返回 409 |
+| GET | `/api/workbench/tickets/{id}/messages` | agent/admin | 返回最新 `ticket`、最近 100 条 `messages` 与最近 100 条 `actions`，各记录按发生顺序返回 |
+| POST | `/api/workbench/tickets/{id}/messages` | 当前负责人 | 处理中才可回复；用户在"我的工单"可见；权限由后端事务校验 |
 
 消息字段：`id / sender_role(user|agent) / sender_name / content / created_at`。
+
+处理记录字段：`id / action(claim|release|resolve) / operator_id / operator / previous_owner_id / created_at`，仅工作台可读。已解决工单双方只读；继续求助需新会话转人工。队列规模、对话分页及自动派单仍待单独改进，不承诺多机共享 SQLite。
 
 确定性转人工：聊天中发送"转人工 / 人工客服 / 找人工 / 转接人工"等表达 → 系统直接建单
 （不经模型），答复含工单号与当前状态；同会话重试返回原单（幂等）。
