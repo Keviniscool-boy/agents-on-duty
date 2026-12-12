@@ -128,7 +128,9 @@ def test_busy_resume_does_not_release_someone_elses_outbox_lease(refund):
     sales.record_refund_decision(refund["id"], "approve", "ok", "staff")
     event = sales.claim_handoff(refund["id"])
     assert sales.claim_session_turn("handoff-session", "other-request")
-    assert asyncio.run(api._resume_handoff(refund["id"])) == {"resumed": False, "response": "", "pending": True}
+    result = asyncio.run(api._resume_handoff(refund["id"]))
+    assert 1 <= result.pop("retry_after") <= 300
+    assert result == {"resumed": False, "response": "", "pending": True}
     with closing(sales._connect()) as connection:
         row = connection.execute("SELECT status,claimed_at,failure_count FROM handoff_outbox").fetchone()
         assert tuple(row) == ("running", event["claimed_at"], 0)

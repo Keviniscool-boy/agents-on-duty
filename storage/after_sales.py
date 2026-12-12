@@ -1,6 +1,7 @@
 """演示用售后服务；不执行任何真实支付。"""
 
 import hashlib
+import math
 import os
 import sqlite3
 import uuid
@@ -135,6 +136,25 @@ def _connect():
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _remaining_seconds(deadline: datetime) -> int:
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return max(0, math.ceil((deadline - _now()).total_seconds()))
+
+
+def _session_retry_after(db, session_id: str) -> int:
+    row = db.execute(
+        "SELECT expires_at FROM session_turn_locks WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    return _remaining_seconds(datetime.fromisoformat(row["expires_at"])) if row else 0
+
+
+def session_turn_retry_after(session_id: str) -> int:
+    """Report the existing guard's remaining time without releasing or extending it."""
+    with closing(_connect()) as db:
+        return _session_retry_after(db, session_id)
 
 
 def claim_session_turn(session_id: str, token: str) -> bool:
@@ -588,7 +608,9 @@ def claim_handoff(refund_id: str) -> dict | None:
             if _now() - datetime.fromisoformat(event["claimed_at"]) < timedelta(
                 minutes=5
             ):
-                return {**event, "error": "resume_in_progress"}
+                return {**event, "error": "resume_in_progress", "retry_after": _remaining_seconds(
+                    datetime.fromisoformat(event["claimed_at"]) + timedelta(minutes=5)
+                )}
         token = _now().isoformat()
         db.execute(
             "UPDATE handoff_outbox SET status = 'running', claimed_at = ? WHERE id = ?",
@@ -603,10 +625,21 @@ def claim_handoff(refund_id: str) -> dict | None:
 def get_handoff(refund_id: str) -> dict | None:
     with closing(_connect()) as db:
         row = db.execute(
-            "SELECT id, refund_id, session_id, user_id, action, status, response FROM handoff_outbox WHERE refund_id = ? ORDER BY id DESC LIMIT 1",
+            "SELECT id, refund_id, session_id, user_id, action, status, response, claimed_at FROM handoff_outbox WHERE refund_id = ? ORDER BY id DESC LIMIT 1",
             (refund_id,),
         ).fetchone()
-    return dict(row) if row else None
+        if row is None:
+            return None
+        event = dict(row)
+        claimed_at = event.pop("claimed_at")
+        event["retry_after"] = 0
+        if event["status"] != "done":
+            event["retry_after"] = _session_retry_after(db, event["session_id"])
+            if event["status"] == "running" and claimed_at:
+                event["retry_after"] = max(event["retry_after"], _remaining_seconds(
+                    datetime.fromisoformat(claimed_at) + timedelta(minutes=5)
+                ))
+    return event
 
 
 def has_pending_handoff(session_id: str, user_id: str) -> bool:
