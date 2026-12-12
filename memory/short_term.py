@@ -13,6 +13,7 @@
 
 import json
 import logging
+import os
 import time
 from datetime import datetime
 
@@ -54,11 +55,15 @@ class ShortTermMemory:
 
     def __init__(
         self,
-        redis_url: str = "redis://localhost:6379/0",
+        redis_url: str | None = None,
         max_turns: int = 20,
         ttl_seconds: int = 1800,
     ):
-        self.redis_url = redis_url
+        # Explicit arguments override deployment config; localhost is for local runs.
+        self.redis_url = (
+            redis_url if redis_url is not None
+            else os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        )
         self.max_turns = max_turns
         self.ttl_seconds = ttl_seconds
         self.redis = None
