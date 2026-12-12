@@ -97,6 +97,8 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 |---|---|---|---|
 | GET | `/api/tickets` | 登录 | **仅本人的**工单；`?limit≤100&offset≥0`；稳定排序（创建时间倒序）；返回 `{"tickets":[...], "total":n}` |
 | GET | `/api/workbench/tickets` | agent/admin | 工作台队列，最多 200 条；`?status=` 过滤 |
+| GET | `/api/tickets/page` | 登录 | 本人工单游标分页，新版网页使用 |
+| GET | `/api/workbench/tickets/page` | agent/admin | 队列游标分页；状态与负责人过滤 |
 | POST | `/api/workbench/tickets/{id}/claim` | agent/admin | 原子认领；并发只有一名客服成功，同一负责人重复认领幂等 |
 | POST | `/api/workbench/tickets/{id}/release` | 负责人/admin | 释放回待认领；管理员可释放他人的工单，不隐式抢单 |
 | POST | `/api/workbench/tickets/{id}/status` | agent/admin | `processing` 等价认领；`resolved` 仅当前负责人可执行，已解决不可重新认领 |
@@ -116,9 +118,28 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 | GET | `/api/workbench/tickets/{id}/messages` | agent/admin | 返回最新 `ticket`、最近 100 条 `messages` 与最近 100 条 `actions`，各记录按发生顺序返回 |
 | POST | `/api/workbench/tickets/{id}/messages` | 当前负责人 | 处理中才可回复；用户在"我的工单"可见；权限由后端事务校验 |
 
-消息字段：`id / sender_role(user|agent) / sender_name / content / created_at`。
+消息字段：`id / ticket_id / sender_role(user|agent) / sender_name / content / created_at`；有客户端编号的消息另带 `message_id`，旧消息没有此字段。
 
-处理记录字段：`id / action(claim|release|resolve) / operator_id / operator / previous_owner_id / created_at`，仅工作台可读。已解决工单双方只读；继续求助需新会话转人工。队列规模、对话分页及自动派单仍待单独改进，不承诺多机共享 SQLite。
+处理记录字段：`id / action(claim|release|resolve) / operator_id / operator / previous_owner_id / created_at`，仅工作台可读。已解决工单双方只读；继续求助需新会话转人工。不承诺多机共享 SQLite 或自动派单。
+
+### 新版队列与对话分页
+
+- 两个队列 `/page` 接口均接受 `limit`（默认 30，1–100）和 `before`（上页返回的 `next_cursor`，首次省略）。返回 `{tickets, has_more, next_cursor}`，按创建时间与内部键倒序；无需一次取出全部工单。旧接口保留原上限。
+- 工作台支持 `status=pending|processing|resolved`（空为全部）及 `assignment=all|mine|unassigned`。`mine` 始终使用认证客服身份；旧版 `created` 状态在新接口归为 `pending`。
+- 队列游标绑定用户、客服与筛选条件；切换条件需重新读取第一页。游标不是授权凭据，每页独立鉴权；不是冻结快照，状态或负责人变化后刷新可见。
+- `GET /api/tickets/{id}/messages/page` 仅工单归属人；`GET /api/workbench/tickets/{id}/messages/page` 限 agent/admin。返回 `{ticket, messages, has_more, next_cursor}`，工作台另含最近 100 条 `actions`。
+- 对话 `limit` 默认 30，1–100。首次返回最新一页，按消息行号正序显示；`before`（正整数）向前读旧消息；`after`（非负整数）从该行号之后向后补取，`after=0` 可从空对话开始。两者互斥，有后续页时沿 `next_cursor` 继续直到 `has_more=false`。
+- 新网页仅在对话可见时每 5 秒轮询，失败退避至最多 30 秒；每次读取 15 秒超时，恢复后跨页补齐。打开旧页保留阅读位置；列表新增或过滤变化须刷新队列。此处没有后台通知或离线消息推送。
+- 错误：400 无效/不匹配游标、同时传 before/after；403 非本人或角色不足；404 工单不存在；422 参数越界；503 存储暂不可用。读取失败保留已加载对话，不以空列表冒充成功。
+
+### 回复确认与重试
+
+两个回复 POST 均可提交 `{content, message_id}`。编号为 1–64 位字母、数字、下划线或连字符，新网页为每次新回复生成稳定编号；重试必须保留编号和原文。
+
+- 去重范围为工单、发送角色、认证发送者 ID 与消息编号。编号绑定记录和消息在同一事务保存；并发重试只写一条。同编号改原文返回 409。
+- 回复已经保存、但客户端没收到确认时，重试返回原消息；即使随后工单已释放或解决，也只重放已存结果，不产生新回复。新的回复仍执行负责人及结单状态校验。
+- 写入或确认失败返回 503；新网页 15 秒确认超时后保留原文，提供手动“重试此回复”，不自动重新发送。轮询读到匹配的已存消息也能消除重试提示。
+- 省略编号的旧客户端不具备消息级去重；网页待确认原文只保存在当前页面，关闭或刷新页面后不能保证找回尚未保存的回复。
 
 确定性转人工：聊天中发送"转人工 / 人工客服 / 找人工 / 转接人工"等表达 → 系统直接建单
 （不经模型），答复含工单号与当前状态；同会话重试返回原单（幂等）。

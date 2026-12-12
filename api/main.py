@@ -93,6 +93,8 @@ from tools.ticket_store import (
     list_user_tickets,
     update_ticket_status,
     release_ticket,
+    read_ticket_page,
+    read_ticket_messages_page,
 )
 from tracing.otel_config import get_metrics, init_tracer, trace_agent_call
 from tracing.admin_audit import trace_scope, list_events, list_runs
@@ -259,6 +261,7 @@ class TicketStatusRequest(BaseModel):
 
 class TicketMessageRequest(BaseModel):
     content: str
+    message_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class RefundInformationRequest(BaseModel):
@@ -430,11 +433,76 @@ def user_tickets(
     return list_user_tickets(current_user["id"], limit=limit, offset=offset)
 
 
+@app.get("/api/tickets/page")
+def user_ticket_page(
+    limit: int = Query(30, ge=1, le=100),
+    before: str | None = Query(None, min_length=1, max_length=4096),
+    current_user: dict = Depends(get_current_user),
+):
+    try:
+        return read_ticket_page(user_id=current_user["id"], limit=limit, before=before)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="工单列表暂不可用，请稍后重试") from exc
+
+
+@app.get("/api/workbench/tickets/page")
+def workbench_ticket_page(
+    limit: int = Query(30, ge=1, le=100),
+    before: str | None = Query(None, min_length=1, max_length=4096),
+    assignment: str = Query("all", pattern="^(all|mine|unassigned)$"),
+    status: str = Query("", pattern="^(|pending|processing|resolved)$"),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    try:
+        return read_ticket_page(operator_id=operator["id"], assignment=assignment, status=status, limit=limit, before=before)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="工单队列暂不可用，请稍后重试") from exc
+
+
 def _load_ticket_or_404(ticket_id: str) -> dict:
     ticket = get_ticket(ticket_id)
     if ticket is None:
         raise HTTPException(status_code=404, detail="工单不存在")
     return ticket
+
+
+def _ticket_message_page(ticket_id, limit, before, after, *, user_id=None, staff=False):
+    try:
+        ticket = _load_ticket_or_404(ticket_id)
+        if not staff and ticket.get("user_id") != user_id:
+            raise HTTPException(status_code=403, detail="只能查看自己的工单")
+        page = read_ticket_messages_page(ticket_id, limit, before=before, after=after)
+        return {**page, "ticket": ticket, **({"actions": list_ticket_actions(ticket_id)} if staff else {})}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="工单对话暂不可用，请稍后重试") from exc
+
+
+@app.get("/api/tickets/{ticket_id}/messages/page")
+def user_ticket_message_page(
+    ticket_id: str,
+    limit: int = Query(30, ge=1, le=100),
+    before: int | None = Query(None, ge=1, lt=2**63),
+    after: int | None = Query(None, ge=0, lt=2**63),
+    current_user: dict = Depends(get_current_user),
+):
+    return _ticket_message_page(ticket_id, limit, before, after, user_id=current_user["id"])
+
+
+@app.get("/api/workbench/tickets/{ticket_id}/messages/page")
+def workbench_ticket_message_page(
+    ticket_id: str,
+    limit: int = Query(30, ge=1, le=100),
+    before: int | None = Query(None, ge=1, lt=2**63),
+    after: int | None = Query(None, ge=0, lt=2**63),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    return _ticket_message_page(ticket_id, limit, before, after, staff=True)
 
 
 @app.get("/api/tickets/{ticket_id}")
@@ -468,11 +536,15 @@ def user_ticket_reply(
             "user",
             request.content,
             current_user.get("username", ""),
+            operator_id=current_user["id"],
+            message_id=request.message_id or "",
         )
     except TicketConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="回复尚未确认保存，请使用原消息编号重试") from exc
     return {"message": message}
 
 
@@ -501,11 +573,14 @@ def workbench_ticket_reply(
             request.content,
             operator.get("username", ""),
             operator_id=operator["id"],
+            message_id=request.message_id or "",
         )
     except TicketConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="回复尚未确认保存，请使用原消息编号重试") from exc
     return {"message": message}
 
 

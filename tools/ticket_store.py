@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import binascii
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -10,6 +12,10 @@ from pathlib import Path
 
 
 STORE_PATH = Path(__file__).resolve().parents[1] / "data" / "ticket_idempotency.sqlite3"
+_CREATED = "COALESCE(json_extract(result_json, '$.created_at'), '')"
+_USER = "COALESCE(json_extract(result_json, '$.user_id'), '')"
+_STATUS = "CASE WHEN COALESCE(json_extract(result_json, '$.status'), 'created') IN ('pending', 'created') THEN 'pending' ELSE json_extract(result_json, '$.status') END"
+_OWNER = "CASE WHEN json_type(result_json, '$.assigned_to_id') IS NULL THEN CASE WHEN json_extract(result_json, '$.status') IN ('processing', 'resolved') THEN COALESCE(json_extract(result_json, '$.handled_by_id'), '') ELSE '' END ELSE COALESCE(json_extract(result_json, '$.assigned_to_id'), '') END"
 
 
 class TicketConflict(ValueError):
@@ -28,10 +34,12 @@ def _normalize_ticket(ticket: dict) -> dict:
 
 
 def _find_ticket(connection, ticket_id: str):
-    for key, raw in connection.execute("SELECT idempotency_key, result_json FROM ticket_idempotency"):
-        ticket = json.loads(raw)
-        if ticket.get("ticket_id") == ticket_id:
-            return key, _normalize_ticket(ticket)
+    row = connection.execute(
+        "SELECT idempotency_key, result_json FROM ticket_idempotency WHERE json_extract(result_json, '$.ticket_id') = ?",
+        (ticket_id,),
+    ).fetchone()
+    if row:
+        return row[0], _normalize_ticket(json.loads(row[1]))
     return None, None
 
 
@@ -76,6 +84,22 @@ def _connect() -> sqlite3.Connection:
         )"""
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_ticket_actions_ticket ON ticket_actions(ticket_id, id)")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS ticket_message_requests (
+            ticket_id TEXT NOT NULL, sender_role TEXT NOT NULL, sender_id TEXT NOT NULL,
+            message_id TEXT NOT NULL, message_row_id INTEGER NOT NULL UNIQUE,
+            PRIMARY KEY (ticket_id, sender_role, sender_id, message_id)
+        )"""
+    )
+    # 表达式索引直接覆盖旧 JSON 数据，无需改写既有工单或复制一份状态。
+    for name, expression in (
+        ("identity", "json_extract(result_json, '$.ticket_id')"),
+        ("created", f"{_CREATED} DESC, idempotency_key DESC"),
+        ("user", f"{_USER}, {_CREATED} DESC, idempotency_key DESC"),
+        ("status", f"{_STATUS}, {_CREATED} DESC, idempotency_key DESC"),
+        ("owner", f"{_OWNER}, {_CREATED} DESC, idempotency_key DESC"),
+    ):
+        connection.execute(f"CREATE INDEX IF NOT EXISTS idx_ticket_page_{name} ON ticket_idempotency({expression})")
     return connection
 
 
@@ -141,18 +165,13 @@ def list_tickets(limit: int = 100, offset: int = 0, status: str = "") -> list[di
     """返回已存的全部工单，兼容缺少元数据的历史记录。"""
     connection = _connect()
     try:
+        where = " WHERE COALESCE(json_extract(result_json, '$.status'), 'created') = ?" if status else ""
         rows = connection.execute(
-            "SELECT result_json FROM ticket_idempotency"
+            "SELECT result_json FROM ticket_idempotency" + where + f" ORDER BY {_CREATED} DESC, idempotency_key DESC LIMIT ? OFFSET ?",
+            (*((status,) if status else ()), limit, offset),
         ).fetchall()
         tickets = [_normalize_ticket(json.loads(row[0])) for row in rows]
-        if status:
-            tickets = [
-                ticket
-                for ticket in tickets
-                if ticket.get("status", "created") == status
-            ]
-        tickets.sort(key=lambda ticket: ticket.get("created_at", ""), reverse=True)
-        return tickets[offset : offset + limit]
+        return tickets
     finally:
         connection.close()
 
@@ -162,17 +181,12 @@ def list_user_tickets(user_id: str, limit: int = 20, offset: int = 0) -> dict:
     connection = _connect()
     try:
         rows = connection.execute(
-            "SELECT result_json FROM ticket_idempotency"
+            f"SELECT result_json FROM ticket_idempotency WHERE {_USER} = ? ORDER BY {_CREATED} DESC, idempotency_key DESC LIMIT ? OFFSET ?",
+            (user_id, limit, offset),
         ).fetchall()
-        tickets = []
-        for row in rows:
-            ticket = _normalize_ticket(json.loads(row[0]))
-            if ticket.get("user_id") == user_id:
-                tickets.append(ticket)
-        tickets.sort(key=lambda ticket: ticket.get("created_at", ""), reverse=True)
         return {
-            "tickets": tickets[offset : offset + limit],
-            "total": len(tickets),
+            "tickets": [_normalize_ticket(json.loads(row[0])) for row in rows],
+            "total": connection.execute(f"SELECT COUNT(*) FROM ticket_idempotency WHERE {_USER} = ?", (user_id,)).fetchone()[0],
         }
     finally:
         connection.close()
@@ -268,6 +282,7 @@ def add_ticket_message(
     sender_name: str = "",
     *,
     operator_id: str = "",
+    message_id: str = "",
 ) -> dict | None:
     """向工单追加一条对话消息；工单不存在时返回 None。"""
     content = (content or "").strip()
@@ -275,6 +290,8 @@ def add_ticket_message(
         raise ValueError("消息内容须为 1-2000 字")
     if sender_role not in {"user", "agent"}:
         raise ValueError("sender_role 只能是 user 或 agent")
+    if message_id and not operator_id:
+        raise ValueError("带编号的消息必须有认证发送者")
     connection = _connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -282,6 +299,16 @@ def add_ticket_message(
         if ticket is None:
             connection.rollback()
             return None
+        if message_id:
+            saved = connection.execute(
+                "SELECT m.id, m.sender_role, m.sender_name, m.content, m.created_at, r.message_id FROM ticket_message_requests r JOIN ticket_messages m ON m.id=r.message_row_id WHERE r.ticket_id=? AND r.sender_role=? AND r.sender_id=? AND r.message_id=?",
+                (ticket_id, sender_role, operator_id, message_id),
+            ).fetchone()
+            if saved:
+                if saved[3] != content:
+                    raise TicketConflict("同一消息编号不能修改原文")
+                connection.rollback()
+                return _message_dict(ticket_id, saved)
         if ticket.get("status") == "resolved":
             raise TicketConflict("工单已解决，仅供查看；如需协助，请在新会话中转人工")
         if sender_role == "agent":
@@ -291,15 +318,13 @@ def add_ticket_message(
             "INSERT INTO ticket_messages (ticket_id, sender_role, sender_name, content, created_at) VALUES (?, ?, ?, ?, ?)",
             (ticket_id, sender_role, sender_name, content, created_at),
         )
+        if message_id:
+            connection.execute(
+                "INSERT INTO ticket_message_requests VALUES (?, ?, ?, ?, ?)",
+                (ticket_id, sender_role, operator_id, message_id, cursor.lastrowid),
+            )
         connection.commit()
-        return {
-            "id": cursor.lastrowid,
-            "ticket_id": ticket_id,
-            "sender_role": sender_role,
-            "sender_name": sender_name,
-            "content": content,
-            "created_at": created_at,
-        }
+        return _message_dict(ticket_id, (cursor.lastrowid, sender_role, sender_name, content, created_at, message_id))
     except Exception:
         connection.rollback()
         raise
@@ -312,20 +337,10 @@ def list_ticket_messages(ticket_id: str, limit: int = 100) -> list[dict]:
     connection = _connect()
     try:
         rows = connection.execute(
-            "SELECT id, sender_role, sender_name, content, created_at FROM ticket_messages WHERE ticket_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT m.id, m.sender_role, m.sender_name, m.content, m.created_at, r.message_id FROM ticket_messages m LEFT JOIN ticket_message_requests r ON r.message_row_id=m.id WHERE m.ticket_id = ? ORDER BY m.id DESC LIMIT ?",
             (ticket_id, limit),
         ).fetchall()
-        return [
-            {
-                "id": row[0],
-                "ticket_id": ticket_id,
-                "sender_role": row[1],
-                "sender_name": row[2],
-                "content": row[3],
-                "created_at": row[4],
-            }
-            for row in reversed(rows)
-        ]
+        return [_message_dict(ticket_id, row) for row in reversed(rows)]
     finally:
         connection.close()
 
@@ -339,5 +354,84 @@ def list_ticket_actions(ticket_id: str, limit: int = 100) -> list[dict]:
             (ticket_id, limit),
         ).fetchall()
         return [dict(zip(("id", "action", "operator_id", "operator", "previous_owner_id", "created_at"), row)) for row in reversed(rows)]
+    finally:
+        connection.close()
+
+
+def _message_dict(ticket_id, row):
+    message = dict(zip(("id", "sender_role", "sender_name", "content", "created_at"), row[:5]))
+    message["ticket_id"] = ticket_id
+    if row[5]:
+        message["message_id"] = row[5]
+    return message
+
+
+def read_ticket_messages_page(ticket_id: str, limit: int = 30, *, before: int | None = None, after: int | None = None) -> dict:
+    if before is not None and after is not None:
+        raise ValueError("before 和 after 不能同时使用")
+    if not 1 <= limit <= 100 or (before is not None and not 0 < before < 2**63) or (after is not None and not 0 <= after < 2**63):
+        raise ValueError("消息分页参数无效")
+    ascending = after is not None
+    boundary = " AND m.id > ?" if ascending else " AND m.id < ?" if before is not None else ""
+    params = (ticket_id, *((after if ascending else before,) if boundary else ()), limit + 1)
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            "SELECT m.id, m.sender_role, m.sender_name, m.content, m.created_at, r.message_id FROM ticket_messages m LEFT JOIN ticket_message_requests r ON r.message_row_id=m.id WHERE m.ticket_id=?"
+            + boundary + (" ORDER BY m.id ASC" if ascending else " ORDER BY m.id DESC") + " LIMIT ?", params,
+        ).fetchall()
+        has_more = len(rows) > limit
+        selected = rows[:limit]
+        return {
+            "messages": [_message_dict(ticket_id, row) for row in (selected if ascending else reversed(selected))],
+            "has_more": has_more,
+            "next_cursor": selected[-1][0] if has_more else None,
+        }
+    finally:
+        connection.close()
+
+
+def read_ticket_page(*, user_id: str | None = None, operator_id: str = "", assignment: str = "all", status: str = "", limit: int = 30, before: str | None = None) -> dict:
+    if not 1 <= limit <= 100 or assignment not in {"all", "mine", "unassigned"}:
+        raise ValueError("工单分页参数无效")
+    if assignment != "all" and not operator_id:
+        raise ValueError("负责人筛选需要客服身份")
+    scope = [user_id, operator_id, assignment, status]
+    where, params = [], []
+    if user_id is not None:
+        where.append(f"{_USER} = ?")
+        params.append(user_id)
+    if status:
+        where.append(f"({_STATUS}) = ?")
+        params.append(status)
+    if assignment != "all":
+        where.append(f"({_OWNER}) = ?")
+        params.append(operator_id if assignment == "mine" else "")
+    if before:
+        try:
+            if len(before) > 4096:
+                raise ValueError
+            data = json.loads(base64.b64decode(before + "=" * (-len(before) % 4), altchars=b"-_", validate=True))
+            created, key = data["k"]
+            if data["v"] != 1 or data["scope"] != scope or not isinstance(created, str) or not isinstance(key, str):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error) as exc:
+            raise ValueError("工单游标无效，请刷新列表") from exc
+        where.append(f"({_CREATED}, idempotency_key) < (?, ?)")
+        params.extend((created, key))
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            "SELECT result_json, idempotency_key FROM ticket_idempotency"
+            + (" WHERE " + " AND ".join(where) if where else "")
+            + f" ORDER BY {_CREATED} DESC, idempotency_key DESC LIMIT ?", (*params, limit + 1),
+        ).fetchall()
+        has_more = len(rows) > limit
+        tickets = [_normalize_ticket(json.loads(row[0])) for row in rows[:limit]]
+        cursor = None
+        if has_more:
+            payload = {"v": 1, "scope": scope, "k": [tickets[-1].get("created_at") or "", rows[limit-1][1]]}
+            cursor = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        return {"tickets": tickets, "has_more": has_more, "next_cursor": cursor}
     finally:
         connection.close()

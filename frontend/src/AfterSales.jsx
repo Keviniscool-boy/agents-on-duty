@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useTicketQueue } from "./useTicketQueue.js";
+import TicketConversation from "./TicketConversation.jsx";
 
 const orderStatus = { delivered: "已签收", cancelled: "已取消", paid: "已支付", shipped: "已发货" };
 const refundStatus = { pending_review: "待人工审核", cancelled: "已撤回", approved: "已批准", rejected: "已拒绝", completed: "已完成" };
 const ticketStatus = { pending: "待处理", processing: "处理中", resolved: "已解决", cancelled: "已撤回", rejected: "已拒绝" };
 
-export default function AfterSales() {
+export default function AfterSales({ user }) {
   const [orders, setOrders] = useState([]);
   const [refunds, setRefunds] = useState([]);
-  const [tickets, setTickets] = useState([]);
+  const ticketQueue = useTicketQueue("/api/tickets/page");
+  const tickets = ticketQueue.tickets;
   const [selected, setSelected] = useState("");
   const [reason, setReason] = useState("");
   const [applicationType, setApplicationType] = useState("");
@@ -19,20 +22,15 @@ export default function AfterSales() {
   const [informationId, setInformationId] = useState("");
   const [information, setInformation] = useState("");
   const [openTicketId, setOpenTicketId] = useState("");
-  const [ticketThread, setTicketThread] = useState({ ticket: null, messages: [] });
-  const [ticketReply, setTicketReply] = useState("");
-  const ticketReadVersion = useRef(0);
   const requestKey = useRef("");
 
   const refresh = useCallback(async () => {
-    const [orderData, refundData, ticketData] = await Promise.all([
+    const [orderData, refundData] = await Promise.all([
       api("/api/orders"),
       api("/api/refunds"),
-      api("/api/tickets"),
     ]);
     setOrders(orderData.orders || []);
     setRefunds(refundData.refunds || []);
-    setTickets(ticketData.tickets || []);
   }, []);
 
   useEffect(() => {
@@ -101,51 +99,8 @@ export default function AfterSales() {
     }
   }
 
-  async function toggleTicketThread(ticketId) {
-    if (busy) return;
-    const version = ++ticketReadVersion.current;
-    if (openTicketId === ticketId) {
-      setOpenTicketId("");
-      return;
-    }
-    setError("");
-    setOpenTicketId(ticketId);
-    setTicketReply("");
-    setTicketThread({ ticket: null, messages: [] });
-    try {
-      const data = await api(`/api/tickets/${encodeURIComponent(ticketId)}`);
-      if (version !== ticketReadVersion.current) return;
-      setTicketThread({ ticket: data.ticket || null, messages: data.messages || [] });
-    } catch (err) {
-      if (version !== ticketReadVersion.current) return;
-      setTicketThread({ ticket: null, messages: [] });
-      setError(err.message);
-    }
-  }
-
-  async function replyTicket(event) {
-    event.preventDefault();
-    if (busy || !openTicketId || !ticketReply.trim()) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/api/tickets/${encodeURIComponent(openTicketId)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ content: ticketReply.trim() }),
-      });
-      setTicketReply("");
-      const data = await api(`/api/tickets/${encodeURIComponent(openTicketId)}`);
-      setTicketThread({ ticket: data.ticket || null, messages: data.messages || [] });
-      await refresh();
-    } catch (err) {
-      setError(err.message);
-      try {
-        const data = await api(`/api/tickets/${encodeURIComponent(openTicketId)}`);
-        setTicketThread({ ticket: data.ticket || null, messages: data.messages || [] });
-      } catch { /* 保留原文供用户稍后重试 */ }
-    } finally {
-      setBusy(false);
-    }
+  function toggleTicketThread(ticketId) {
+    if (!busy) setOpenTicketId((current) => current === ticketId ? "" : ticketId);
   }
 
   return (
@@ -182,6 +137,9 @@ export default function AfterSales() {
           {refunds.length === 0 && <p className="muted">暂无退款申请</p>}
         </div>
         <h3>我的工单</h3>
+        <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.refresh}>刷新工单列表</button>
+        {ticketQueue.error && <p className="error" role="alert">{ticketQueue.error}</p>}
+        {ticketQueue.loading && <p className="muted">正在加载工单...</p>}
         <div className="after-sales-list">
           {tickets.map((ticket) => <article className="after-sales-row" key={ticket.ticket_id} data-status={ticket.status}>
             <div>
@@ -194,29 +152,11 @@ export default function AfterSales() {
                 {openTicketId === ticket.ticket_id ? "收起对话" : ticket.status === "resolved" ? "查看对话" : "查看对话 / 追问"}
               </button>
             </div>
-            {openTicketId === ticket.ticket_id && <div className="ticket-thread-user">
-              <div className="ticket-thread">
-                {!ticketThread.ticket && <p className="muted">{error ? "对话读取失败，请收起后重试。" : "正在加载对话..."}</p>}
-                {ticketThread.ticket && ticketThread.messages.length === 0 && <p className="muted">暂无对话；客服回复后会显示在这里。</p>}
-                {ticketThread.messages.map((message) => (
-                  <div key={message.id} className={`ticket-msg ${message.sender_role}`}>
-                    <span className="ticket-msg-meta">{message.sender_role === "agent" ? `客服 ${message.sender_name || ""}` : "我"} · {new Date(message.created_at).toLocaleString("zh-CN")}</span>
-                    <p>{message.content}</p>
-                  </div>
-                ))}
-              </div>
-              {ticketThread.ticket?.status === "resolved" && <p className="muted">工单已解决，仅供查看。如需继续协助，请在新会话中发送“转人工”。</p>}
-              {ticketThread.ticket && ticketThread.ticket.status !== "resolved" && <form className="after-sales-form" onSubmit={replyTicket}>
-                <label>追问 / 补充说明<textarea required rows={2} maxLength={2000} value={ticketReply} onChange={(event) => setTicketReply(event.target.value)} /></label>
-                <div className="after-sales-actions">
-                  <button type="submit" className="primary" disabled={busy || !ticketReply.trim()}>发送</button>
-                  <button type="button" className="text-button" disabled={busy} onClick={() => toggleTicketThread(ticket.ticket_id)}>收起</button>
-                </div>
-              </form>}
-            </div>}
+            {openTicketId === ticket.ticket_id && <TicketConversation key={ticket.ticket_id} ticketId={ticket.ticket_id} user={user} onBusyChange={setBusy} onTicketChange={ticketQueue.update} />}
           </article>)}
-          {tickets.length === 0 && <p className="muted">暂无工单；在对话中发送"转人工"即可创建。</p>}
+          {!ticketQueue.loading && !ticketQueue.error && tickets.length === 0 && <p className="muted">暂无工单；在对话中发送"转人工"即可创建。</p>}
         </div>
+        {ticketQueue.cursor && <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.loadMore}>加载更多工单</button>}
         {informationId && <form className="after-sales-form" onSubmit={submitInformation}>
           <label>补充信息<textarea required maxLength={1000} rows={3} value={information} onChange={(event) => setInformation(event.target.value)} /></label>
           <div className="after-sales-actions"><button className="primary" disabled={busy || !information.trim()}>提交信息</button><button type="button" className="text-button" disabled={busy} onClick={() => setInformationId("")}>取消</button></div>

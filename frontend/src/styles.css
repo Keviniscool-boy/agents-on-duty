@@ -551,3 +551,5 @@ button:focus-visible, .text-button:focus-visible {
   .user-menu > span:not(.user-badge) { display: none; }
   .admin-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.ticket-conversation .ticket-thread { max-height: 380px; overflow-y: auto; overflow-anchor: none; }
+.ticket-conversation .ticket-msg p { white-space: pre-wrap; overflow-wrap: anywhere; }
