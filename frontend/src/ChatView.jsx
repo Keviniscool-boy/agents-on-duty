@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,6 +9,7 @@ import {
 import { API_URL, api, logout, INTENT_CLASS, INTENT_LABELS } from "./api.js";
 import { renderSafeMarkdown, plainText } from "./markdown.js";
 import { readChatStream } from "./chatDelivery.js";
+import { prependHistoryPage } from "./historyPages.js";
 import AfterSales from "./AfterSales.jsx";
 import WorkbenchPanel from "./WorkbenchPanel.jsx";
 import AdminPanel from "./AdminPanel.jsx";
@@ -178,6 +180,9 @@ export default function ChatView({ user, onLogout }) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [historyCursor, setHistoryCursor] = useState(null);
+  const [historyError, setHistoryError] = useState("");
   const [error, setError] = useState("");
   const [showOps, setShowOps] = useState(false);
   const [showAfterSales, setShowAfterSales] = useState(false);
@@ -187,8 +192,11 @@ export default function ChatView({ user, onLogout }) {
   const [showNav, setShowNav] = useState(false);
   const [streamStatus, setStreamStatus] = useState("");
   const messagesEndRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const scrollAnchorRef = useRef(null);
   const sendingRef = useRef(false);
   const historyVersionRef = useRef(0);
+  const loadingOlderRef = useRef(false);
 
   const refreshSessions = useCallback(async () => {
     const data = await api("/api/sessions");
@@ -198,22 +206,50 @@ export default function ChatView({ user, onLogout }) {
   const loadHistory = useCallback(async (id) => {
     if (sendingRef.current) return;
     const version = ++historyVersionRef.current;
+    loadingOlderRef.current = false;
+    scrollAnchorRef.current = null;
+    setLoadingOlder(false);
+    setHistoryError("");
     setShowAfterSales(false);
     setShowWorkbench(false);
     setShowNav(false);
     setLoadingHistory(true);
     setError("");
     try {
-      const data = await api(`/api/history/${id}`);
+      const data = await api(`/api/history/${encodeURIComponent(id)}/messages`);
       if (version !== historyVersionRef.current) return;
       setSessionId(id);
       setMessages(data.messages || []);
+      setHistoryCursor(data.next_cursor || null);
     } catch (err) {
       if (version === historyVersionRef.current) setError(err.message);
     } finally {
       if (version === historyVersionRef.current) setLoadingHistory(false);
     }
   }, []);
+
+  async function loadOlderHistory() {
+    if (!historyCursor || sendingRef.current || loadingHistory || loadingOlderRef.current) return;
+    const version = historyVersionRef.current;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    setHistoryError("");
+    try {
+      const data = await api(`/api/history/${encodeURIComponent(sessionId)}/messages?before=${encodeURIComponent(historyCursor)}`);
+      if (version !== historyVersionRef.current) return;
+      const container = messagesContainerRef.current;
+      if (container) scrollAnchorRef.current = { height: container.scrollHeight, top: container.scrollTop };
+      setMessages((current) => prependHistoryPage(current, data.messages || []));
+      setHistoryCursor(data.next_cursor || null);
+    } catch (err) {
+      if (version === historyVersionRef.current) setHistoryError(err.message);
+    } finally {
+      if (version === historyVersionRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }
 
   useEffect(() => {
     refreshSessions().catch((err) => setError(err.message));
@@ -222,13 +258,20 @@ export default function ChatView({ user, onLogout }) {
     return () => window.removeEventListener("auth-expired", expireHandler);
   }, [onLogout, refreshSessions]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    const container = messagesContainerRef.current;
+    if (anchor && container) {
+      container.scrollTop = anchor.top + container.scrollHeight - anchor.height;
+      scrollAnchorRef.current = null;
+      return;
+    }
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, streamStatus]);
 
   async function sendMessage(message, { messageId } = {}) {
     message = (message ?? "").trim();
-    if (!message || sendingRef.current || loadingHistory) return;
+    if (!message || sendingRef.current || loadingHistory || loadingOlderRef.current) return;
     sendingRef.current = true;
     const id = messageId || crypto.randomUUID();
     const requestSession = sessionId;
@@ -313,6 +356,11 @@ export default function ChatView({ user, onLogout }) {
   function newConversation() {
     if (sendingRef.current) return;
     ++historyVersionRef.current;
+    loadingOlderRef.current = false;
+    scrollAnchorRef.current = null;
+    setLoadingOlder(false);
+    setHistoryCursor(null);
+    setHistoryError("");
     setLoadingHistory(false);
     setShowAfterSales(false);
     setShowWorkbench(false);
@@ -461,8 +509,16 @@ export default function ChatView({ user, onLogout }) {
               <p className="chat-subtitle">{currentTitle}</p>
             </div>
           </div>
-          <div className="messages">
+          <div className="messages" ref={messagesContainerRef}>
             {loadingHistory && <div className="loading-state">正在加载会话...</div>}
+            {!loadingHistory && historyCursor && (
+              <div className="history-pagination">
+                <button className="text-button" onClick={loadOlderHistory} disabled={busy || loadingOlder}>
+                  {loadingOlder ? "正在加载更早消息..." : historyError ? "重试加载更早消息" : "加载更早消息"}
+                </button>
+                {historyError && <p className="error" role="alert">{historyError}</p>}
+              </div>
+            )}
             {!loadingHistory && messages.length === 0 && (
               <div className="empty-state">
                 <h3>有什么可以帮你？</h3>
@@ -482,7 +538,7 @@ export default function ChatView({ user, onLogout }) {
             )}
             {!loadingHistory &&
               messages.map((message, index) => (
-                <div className={`message-row ${message.role}`} key={`${index}-${message.content.slice(0, 24)}`}>
+                <div className={`message-row ${message.role}`} key={message.history_id || message.message_id || `${index}-${message.content.slice(0, 24)}`}>
                   <div className="avatar">
                     {message.role === "user" ? user.username[0].toUpperCase() : "AI"}
                   </div>
@@ -503,7 +559,7 @@ export default function ChatView({ user, onLogout }) {
                       ["failed", "pending"].includes(message.status) && !busy && (
                       <div className="muted">
                         尚未确认回复
-                        <button className="text-button retry-button" disabled={loadingHistory}
+                        <button className="text-button retry-button" disabled={loadingHistory || loadingOlder}
                           onClick={() => sendMessage(message.content, { messageId: message.message_id })}>
                           重试此消息
                         </button>
@@ -543,7 +599,7 @@ export default function ChatView({ user, onLogout }) {
                 }
               }}
             />
-            <button className="send-button" disabled={busy || loadingHistory || !input.trim()} title="发送">
+            <button className="send-button" disabled={busy || loadingHistory || loadingOlder || !input.trim()} title="发送">
               ↑
             </button>
           </form>
