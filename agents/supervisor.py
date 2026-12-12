@@ -17,7 +17,7 @@ from memory.working_memory import WorkingMemory
 from memory.model_context import BudgetedChatModel
 from mcp_client.client import MCPClient
 from tracing.otel_config import trace_agent_call
-from storage.async_io import call_storage
+from storage.async_io import call_storage, wait_owned_io
 
 
 class AgentState(TypedDict):
@@ -340,30 +340,62 @@ async def create_sqlite_checkpointer():
     人工审核需要跨重启恢复，无法创建持久化检查点时应拒绝启动。
     """
     global _CHECKPOINT_CONN
+    connection = None
+    stop_future = None
+    original_stop = None
     try:
         import aiosqlite
         from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
         CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CHECKPOINT_CONN = await aiosqlite.connect(str(CHECKPOINT_PATH))
-        checkpointer = AsyncSqliteSaver(_CHECKPOINT_CONN)
-        await checkpointer.aget_tuple(
+        # Retain the handle before awaiting: cancellation must not lose a late open.
+        connection = aiosqlite.connect(str(CHECKPOINT_PATH))
+        original_stop = connection.stop
+
+        def track_stop():
+            nonlocal stop_future
+            stop_future = original_stop()
+            return stop_future
+
+        # aiosqlite 0.22.1 stops its worker on failed open without awaiting the
+        # public stop() acknowledgement; close() is a no-op when open failed.
+        # Track that exact future on this handle, without sending another stop.
+        connection.stop = track_stop
+        await wait_owned_io(connection)
+        checkpointer = AsyncSqliteSaver(connection)
+        await wait_owned_io(checkpointer.aget_tuple(
             {"configurable": {"thread_id": "__startup_check__"}}
-        )
+        ))
+        _CHECKPOINT_CONN = connection
         return checkpointer
-    except Exception as exc:
-        if _CHECKPOINT_CONN is not None:
-            await _CHECKPOINT_CONN.close()
-            _CHECKPOINT_CONN = None
-        raise RuntimeError("Persistent checkpoint is unavailable") from exc
+    except BaseException as exc:
+        if connection is not None:
+            async def cleanup():
+                try:
+                    await connection.close()
+                finally:
+                    if stop_future is not None:
+                        await stop_future
+            await wait_owned_io(cleanup())
+        if isinstance(exc, Exception):
+            raise RuntimeError("Persistent checkpoint is unavailable") from exc
+        raise
+    finally:
+        if connection is not None and original_stop is not None:
+            connection.stop = original_stop
 
 
 async def close_checkpoint():
     """关闭持久化连接，供应用关闭钩子调用。"""
     global _CHECKPOINT_CONN
-    if _CHECKPOINT_CONN is not None:
-        await _CHECKPOINT_CONN.close()
-        _CHECKPOINT_CONN = None
+    connection = _CHECKPOINT_CONN
+    if connection is not None:
+        async def close_owned():
+            global _CHECKPOINT_CONN
+            await connection.close()
+            if _CHECKPOINT_CONN is connection:
+                _CHECKPOINT_CONN = None
+        await wait_owned_io(close_owned())
 
 
 def create_supervisor_graph(
