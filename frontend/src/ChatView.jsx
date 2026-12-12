@@ -9,6 +9,7 @@ import {
 import { API_URL, api, logout, INTENT_CLASS, INTENT_LABELS } from "./api.js";
 import { renderSafeMarkdown, plainText } from "./markdown.js";
 import { readChatStream } from "./chatDelivery.js";
+import { requestErrorMessage } from "./recoveryFeedback.js";
 import { prependHistoryPage } from "./historyPages.js";
 import AfterSales from "./AfterSales.jsx";
 import WorkbenchPanel from "./WorkbenchPanel.jsx";
@@ -312,7 +313,7 @@ export default function ChatView({ user, onLogout }) {
       }
       if (!response.ok || !response.body) {
         const data = await response.json().catch(() => ({}));
-        throw new Error(data.detail || "请求失败，请稍后重试");
+        throw new Error(requestErrorMessage(data.detail, response.headers.get("Retry-After")));
       }
 
       const data = await readChatStream(response.body, setStreamStatus, () => {

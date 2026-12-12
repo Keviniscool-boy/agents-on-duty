@@ -90,6 +90,7 @@ from storage.after_sales import (
     provide_refund_information,
     release_handoff,
     release_session_turn,
+    session_turn_retry_after,
     record_refund_decision,
 )
 from tools.ticket_store import (
@@ -212,7 +213,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Trace-Id", "X-Message-Id", "X-Session-Id"],
+    expose_headers=["X-Trace-Id", "X-Message-Id", "X-Session-Id", "Retry-After"],
 )
 
 _CORS_ORIGINS_SET = {origin.rstrip("/") for origin in _CORS_ORIGINS}
@@ -760,7 +761,7 @@ async def _resume_handoff(refund_id: str, actor_id: str = "") -> dict:
         if event["status"] == "done":
             return {"resumed": True, "response": event["response"], "pending": False}
         if event.get("error"):
-            return {"resumed": False, "response": "", "pending": True}
+            return {"resumed": False, "response": "", "pending": True, "retry_after": event.get("retry_after", 1)}
         token = event["claimed_at"]
         if graph is None or not await call_storage(
             user_owns_session, event["session_id"], event["user_id"]
@@ -770,7 +771,8 @@ async def _resume_handoff(refund_id: str, actor_id: str = "") -> dict:
             claim_session_turn, event["session_id"], session_token
         )
         if not session_locked:
-            raise RuntimeError("Session is busy")
+            return {"resumed": False, "response": "", "pending": True,
+                    "retry_after": max(1, await call_storage(session_turn_retry_after, event["session_id"]))}
         config = {"configurable": {"thread_id": event["session_id"]}}
         state = await graph.aget_state(config)
         values = state.values or {}
@@ -1040,6 +1042,7 @@ async def decide_refund(
         "resumed": resumed["resumed"],
         "agent_response": resumed["response"],
         "resume_pending": resumed["pending"],
+        "resume_retry_after": resumed.get("retry_after", 0),
         "actions": await asyncio.to_thread(list_refund_actions, refund_id),
     }
 
@@ -1075,7 +1078,7 @@ async def retry_handoff_preparation(
     token = uuid.uuid4().hex
     try:
         if not await call_storage(claim_session_turn, session_id, token):
-            raise HTTPException(status_code=409, detail="会话正在处理中，请稍后重试")
+            await _raise_session_busy(session_id, "会话正在处理中，请稍后重试")
         config = {"configurable": {"thread_id": session_id}}
         state = await graph.aget_state(config)
         if (state.values or {}).get("user_id") != review["user_id"]:
@@ -1447,6 +1450,11 @@ async def _mark_chat_failed(request: ChatRequest, user_id: str):
         logger.warning("Chat turn status update unavailable (%s)", type(exc).__name__)
 
 
+async def _raise_session_busy(session_id: str, message: str):
+    retry_after = max(1, await call_storage(session_turn_retry_after, session_id))
+    raise HTTPException(status_code=409, detail=message, headers={"Retry-After": str(retry_after)})
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 @trace_agent_call("api")
 async def chat(
@@ -1458,7 +1466,7 @@ async def chat(
     # 同会话轮锁：并发消息会踩踏暂停线程，这里串行化处理。
     try:
         if not await call_storage(claim_session_turn, request.session_id, token):
-            raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
+            await _raise_session_busy(request.session_id, "会话正在处理其他请求，请稍后重试")
         with trace_scope(
             get_request_id() or uuid.uuid4().hex, current_user["id"], request.session_id
         ):
@@ -1533,7 +1541,7 @@ async def chat_stream(
     try:
         claimed = await call_storage(claim_session_turn, request.session_id, token)
         if not claimed:
-            raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
+            await _raise_session_busy(request.session_id, "会话正在处理其他请求，请稍后重试")
         session_id, initial_state, config = await _prepare_chat(request, current_user)
     except BaseException as error:
         # 用 BaseException：客户端断开（CancelledError）也必须释放轮锁。

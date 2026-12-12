@@ -3,6 +3,7 @@ import { api } from "./api.js";
 import { useTicketQueue } from "./useTicketQueue.js";
 import TicketConversation from "./TicketConversation.jsx";
 import { readTicketPage } from "./ticketDelivery.js";
+import { resumeNotice } from "./recoveryFeedback.js";
 
 const refundStatus = {
   pending_review: "待人工审核",
@@ -90,7 +91,8 @@ export default function WorkbenchPanel({ user }) {
       setNote("");
       await loadList();
       await openDetail(detail.refund.id);
-      setNotice(action === "need_info" ? "已要求客户补充信息。" : result.resume_pending ? "审核已保存，会话恢复等待重试。" : result.resumed ? "流程已恢复，客户可查看答复。" : "状态已更新。");
+      setNotice(action === "need_info" ? "已要求客户补充信息。" : result.resume_pending || result.resumed
+        ? resumeNotice({ resumed: result.resumed, pending: result.resume_pending, retry_after: result.resume_retry_after }) : "状态已更新。");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -107,7 +109,7 @@ export default function WorkbenchPanel({ user }) {
     try {
       const result = await api(`/api/workbench/refunds/${encodeURIComponent(detail.refund.id)}/resume`, { method: "POST" });
       await openDetail(detail.refund.id);
-      setNotice(result.pending ? "恢复尚未完成，请稍后重试。" : "会话已恢复。");
+      setNotice(resumeNotice(result));
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
 
@@ -195,7 +197,7 @@ export default function WorkbenchPanel({ user }) {
             <p>退款原因：{detail.refund.reason}</p>
             <p>申请类型：{({ no_reason: "无理由退货", quality_issue: "质量问题" })[detail.refund.application_type] || "待确认"}</p>
             <p>规则判定：{detail.refund.policy_reason || "历史申请，未记录"} {detail.refund.policy_ref && `（${detail.refund.policy_ref}）`}</p>
-            {detail.thread_paused && <p className="muted">Agent 流程已暂停在人工审核节点，等待你的决定。</p>}
+            {pending && detail.thread_paused && <p className="muted">Agent 流程已暂停在人工审核节点，等待你的决定。</p>}
             {detail.handoff && (
               <>
                 <p className="muted">Agent 交接摘要：{detail.handoff.agent_summary}</p>
@@ -234,7 +236,10 @@ export default function WorkbenchPanel({ user }) {
           {detail.customer_updates?.length > 0 && <><h3>客户补充</h3><section className="panel-card">{detail.customer_updates.map((update, index) => <p key={index}>{update.content}</p>)}</section></>}
           {detail.refund.ticket_status === "processing" && <p className="muted">等待客户补充信息。</p>}
           {detail.session_id && detail.refund.status === "pending_review" && !detail.thread_paused && <button className="text-button" disabled={busy} onClick={retryPreparation}>重试建立人工审核</button>}
-          {detail.handoff_event && detail.handoff_event.status !== "done" && <button className="text-button" disabled={busy} onClick={retryResume}>重试会话恢复</button>}
+          {detail.handoff_event && detail.handoff_event.status !== "done" && <>
+            <p className="muted" role="status">{resumeNotice({ pending: true, retry_after: detail.handoff_event.retry_after })}</p>
+            <button className="text-button" disabled={busy} onClick={retryResume}>重试会话恢复</button>
+          </>}
 
           {pending && (
             <>

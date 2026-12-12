@@ -51,6 +51,7 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 - 收到编号后可沿用原文及两个 ID 重试；若连接在获得服务端生成编号前断开，重新省略编号提交会被视为新消息。需要可靠重试的调用方应在首次发送前同时生成并保留两个 ID。
 - `message` 限 1–16000 字符，越界返回 422。必要模型输入无法放入预算时返回 413，原消息保留为可重试状态。
 - 错误：403 会话归属冲突；409 等待人工审核 / 轮次占用 / 消息编号内容冲突；503 消息存储暂不可用或尚未确认入库；500 明确报"Agent 处理失败，请稍后重试"（不伪装成功）。
+- 会话轮次占用的 409 带整数秒 `Retry-After`，同步聊天、SSE 建流前及工作台 prepare 一致；跨域可读取该响应头。它表示当前租约剩余时间，正在执行的请求可能提前释放，不是必须等待的处理时长或自动重发指令。重试保持原编号和原文。
 
 ### POST /api/chat/stream（SSE，推荐）· 登录
 事件流（`data: {JSON}\n\n`）：
@@ -174,6 +175,9 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 | POST | `/api/workbench/refunds/{id}/decision` | `approve / reject / need_info`（need_info 必填 note）→ 触发图恢复 |
 | POST | `/api/workbench/refunds/{id}/resume` | 手动重试恢复（租约过期/失败后） |
 | POST | `/api/workbench/refunds/{id}/prepare` | 重建"建单后、暂停前"崩溃检查点的人工审核暂停 |
+
+- 详情的 `handoff_event.retry_after` 为恢复事件或会话保护的剩余秒数，取二者较大值；已完成事件为 0，不暴露内部租约 token。
+- decision 返回 `resumed`、`resume_pending`、`resume_retry_after`；resume 返回 `resumed`、`pending`，租约忙碌时另带 `retry_after`。审批保存与会话恢复是两个结果，pending 不表示审批失败；没有待恢复事件时也不能将 `resumed=false,pending=false` 解读为恢复成功。
 
 ## 8. 管理端（admin）
 

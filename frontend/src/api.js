@@ -1,3 +1,5 @@
+import { requestErrorMessage } from "./recoveryFeedback.js";
+
 export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 // B10：token 已迁移到 httpOnly Cookie（后端 Set-Cookie），
@@ -16,12 +18,7 @@ export async function api(path, options = {}) {
     window.dispatchEvent(new Event("auth-expired"));
   }
   if (!response.ok) {
-    const detail = data.detail;
-    throw new Error(
-      typeof detail === "string"
-        ? detail
-        : detail?.message || "请求失败，请稍后重试",
-    );
+    throw new Error(requestErrorMessage(data.detail, response.headers.get("Retry-After")));
   }
   return data;
 }
