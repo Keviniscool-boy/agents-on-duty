@@ -1,0 +1,179 @@
+"""Knowledge auxiliary failure, reviewed provenance and honest live evaluation."""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from agents.knowledge_rag import KnowledgeRAGAgent
+from memory.model_context import ContextBudgetExceeded
+
+
+@pytest.mark.parametrize("stage", ["rewrite", "rerank"])
+@pytest.mark.parametrize("failure", ["timeout", "exception"])
+def test_optional_stage_falls_back_without_losing_original_query_or_candidates(monkeypatch, stage, failure):
+    import agents.knowledge_rag as module
+    monkeypatch.setattr(module, "AUXILIARY_TIMEOUT_SECONDS", .01, raising=False)
+    cancelled = []
+    class Model:
+        async def ainvoke(self, messages):
+            if failure == "exception":
+                raise RuntimeError("provider private error")
+            try:
+                await asyncio.sleep(5)
+            finally:
+                cancelled.append(True)
+    documents = [{"source": "POL-X v1 §A", "content": "fact", "score": .9}]
+    agent = KnowledgeRAGAgent(Model(), None)
+    async def exercise():
+        if stage == "rewrite":
+            assert await asyncio.wait_for(agent.rewrite_query("original question"), .3) == "original question"
+        else:
+            assert await asyncio.wait_for(agent.rerank_documents("original", documents), .3) == documents
+    asyncio.run(exercise())
+    if failure == "timeout":
+        assert cancelled == [True], "timed out auxiliary requests must be cancelled"
+
+
+@pytest.mark.parametrize("stage", ["rewrite", "rerank"])
+def test_budget_rejection_never_uses_auxiliary_fallback(stage):
+    model = SimpleNamespace(ainvoke=AsyncMock(side_effect=ContextBudgetExceeded("over budget")))
+    agent = KnowledgeRAGAgent(model, None)
+    with pytest.raises(ContextBudgetExceeded):
+        asyncio.run(agent.rewrite_query("question") if stage == "rewrite" else agent.rerank_documents("q", [{"content": "fact"}]))
+
+
+def test_both_auxiliary_failures_still_generate_once_from_actual_search_results(monkeypatch):
+    class Model:
+        def __init__(self):
+            self.calls = []
+        async def ainvoke(self, messages):
+            self.calls.append(messages)
+            if len(self.calls) < 3:
+                raise RuntimeError("auxiliary unavailable")
+            return AIMessage(content="需人工审核，来源 POL-MEMBER-001 v1.0 §会员先行退款")
+    memory = SimpleNamespace(search=AsyncMock(return_value=[{
+        "source": "POL-MEMBER-001 v1.0 §会员先行退款", "content": "先行退款仍需人工审核。", "score": .9,
+    }]))
+    model = Model()
+    result = asyncio.run(KnowledgeRAGAgent(model, memory).process({"messages": [HumanMessage(content="先行退款政策？")]}))
+    memory.search.assert_awaited_once_with("先行退款政策？", top_k=5, min_score=.55)
+    assert len(model.calls) == 3
+    assert "先行退款仍需人工审核。" in model.calls[-1][-1].content
+    assert result["sub_results"]["sources"] == ["POL-MEMBER-001 v1.0 §会员先行退款"]
+
+
+@pytest.mark.parametrize("passed,answer,expected", [
+    (True, "回答，来源 POL-X v1 §A", ["POL-X v1 §A"]),
+    (True, "改写后没有引用", []),
+    (False, "POL-X v1 §A", []),
+])
+def test_api_sources_only_include_actual_retrieval_that_survives_final_review(monkeypatch, passed, answer, expected):
+    import api.main as api
+    monkeypatch.setattr(api, "working_memory", SimpleNamespace(update=lambda *a, **k: None))
+    monkeypatch.setattr(api, "short_term_memory", SimpleNamespace(add_message=AsyncMock()))
+    state = {"final_response": answer, "intent": "knowledge_rag", "current_agent": "knowledge_rag",
+             "compliance_passed": passed, "compliance_reason": "",
+             "sub_results": {"knowledge_rag_context": [{"source": "POL-X v1 §A", "content": "fact"},
+                                                        {"source": "POL-OTHER v1 §B", "content": "other"}]}}
+    response = asyncio.run(api._finalize_chat("session", "user", "q", state))
+    assert response.knowledge_sources == expected
+
+
+def test_corpus_fingerprint_changes_with_loaded_facts_but_does_not_expose_text():
+    from knowledge.service import KnowledgeService
+    memory = SimpleNamespace(documents=[{"content": "private corpus text", "source": "POL-X", "metadata": {}}])
+    service = KnowledgeService(memory)
+    first = service.status()
+    assert "private corpus text" not in json.dumps(first)
+    assert first["corpus_fingerprint"] == service.status()["corpus_fingerprint"]
+    memory.documents[0]["content"] = "new fact"
+    assert service.status()["corpus_fingerprint"] != first["corpus_fingerprint"]
+
+
+CASE = {"id": "test", "question": "退货政策？", "expected_source": "POL-X", "expected_action": "answer", "expected_keywords": ["7"]}
+DATA = {"response": "7 天内申请。POL-X v1 §A", "knowledge_sources": ["POL-X v1 §A"],
+        "knowledge_decision": "answer", "compliance_passed": True}
+
+
+@pytest.mark.parametrize("status,changes", [
+    (500, {}), (200, {"knowledge_decision": "degraded"}),
+    (200, {"compliance_passed": False}), (200, {"knowledge_sources": None}),
+    (200, {"response": 12}),
+])
+def test_failed_or_old_schema_responses_never_count_as_correct(status, changes):
+    from evaluation.run_rag_eval import score_response, summarize
+    case = {**CASE, "expected_source": None, "expected_action": "refuse", "expected_keywords": []}
+    row = score_response(case, status, {**DATA, **changes}, 5)
+    assert not row["valid"] and not row["passed"]
+    summary = summarize([row])
+    assert summary["valid_responses"] == 0 and summary["failed"] == 1
+    assert summary["keyword_match_percent"] is None and summary["p95_ms"] is None
+
+
+def test_evaluation_uses_this_response_sources_not_answer_mentions_alone():
+    from evaluation.run_rag_eval import score_response
+    assert score_response(CASE, 200, DATA, 10)["passed"]
+    forged = score_response(CASE, 200, {**DATA, "knowledge_sources": []}, 10)
+    assert not forged["source_match"] and not forged["citation_scope_valid"] and not forged["passed"]
+    extra = score_response(CASE, 200, {**DATA, "response": DATA["response"] + " POL-FAKE"}, 10)
+    assert not extra["citation_scope_valid"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_live_evaluator_only_calls_status_and_chat_and_detects_corpus_drift(changed):
+    from evaluation.run_rag_eval import evaluate, summarize
+    calls = []
+    def serve(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/knowledge/status":
+            return httpx.Response(200, json={"corpus_fingerprint": "changed" if changed and len(calls) > 1 else "corpus",
+                                             "configuration_fingerprint": "config"})
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["message_id"] and payload["session_id"].startswith("rag-eval-")
+        return httpx.Response(200, json=DATA)
+    async def exercise():
+        async with httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve)) as client:
+            return await evaluate(client, [CASE], repeat=2)
+    rows, _, _, consistent = asyncio.run(exercise())
+    assert consistent is not changed
+    assert calls == [("GET", "/api/knowledge/status"), ("POST", "/api/chat"), ("POST", "/api/chat"), ("GET", "/api/knowledge/status")]
+    assert summarize(rows)["passed"] == (0 if changed else 2)
+
+
+def test_report_comparison_rejects_changed_server_configuration():
+    from evaluation.suite import compare
+    baseline = {"configuration_fingerprint": "old", "environment_consistent": True}
+    candidate = {"configuration_fingerprint": "new", "environment_consistent": True}
+    assert "configuration_fingerprint" in compare(baseline, candidate)["reasons"]
+
+
+def test_model_timeout_is_recorded_as_cancelled_not_success(tmp_path, monkeypatch):
+    from auth import database
+    from tracing.llm import TracedChatModel
+    from tracing.admin_audit import list_events, trace_scope
+    from tracing.otel_config import get_metrics
+    monkeypatch.setattr(database, "DATABASE_PATH", tmp_path / "audit.sqlite3")
+    database.init_database()
+    class WaitingModel:
+        async def ainvoke(self, messages):
+            await asyncio.sleep(5)
+    async def exercise():
+        with trace_scope("knowledge-timeout", "u", "s"):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(TracedChatModel(WaitingModel(), "timeout-fixture").ainvoke([]), .01)
+    asyncio.run(exercise())
+    events = list_events(10, trace_id="knowledge-timeout")
+    assert len(events) == 1 and events[0]["outcome"] == "cancelled"
+    summary = get_metrics().get_summary()["model_calls"]["timeout-fixture"]
+    assert summary["total_calls"] == 1 and summary["error_rate"] == 1
+
+
+def test_reference_appendix_cannot_make_a_wrong_answer_pass_keyword_checks():
+    from evaluation.run_rag_eval import score_response
+    row = score_response(CASE, 200, {**DATA, "response": "可以在30天内退货。\n\n参考片段：\nPOL-X v1 §A：7 天内申请。"}, 10)
+    assert row["source_match"] and not row["keyword_match"] and not row["passed"]

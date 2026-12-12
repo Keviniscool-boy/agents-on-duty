@@ -1,5 +1,6 @@
 import asyncio
 import anyio
+import hashlib
 import json
 import logging
 import os
@@ -299,6 +300,8 @@ class ChatResponse(BaseModel):
     awaiting_human: bool = False
     # 阶段四：知识库回答的决策（answer / refuse / degraded）与转人工建议。
     knowledge_decision: str = ""
+    # Selected retrieval sources that survive in the reviewed final response.
+    knowledge_sources: list[str] = Field(default_factory=list)
     handoff_required: bool = False
     # 结构化订单卡片：order_query 工具的可信结果原样下发，前端据此渲染卡片；
     # 没有结构化数据时前端保持纯文本显示，不从自然语言猜金额或状态。
@@ -634,7 +637,21 @@ async def knowledge_search(
 
 @app.get("/api/knowledge/status")
 def knowledge_status(current_user: dict = Depends(get_current_user)):
-    return KnowledgeService(long_term_memory).status()
+    result = KnowledgeService(long_term_memory).status()
+    embedding = getattr(long_term_memory, "embedding_identity", {})
+    configuration = {
+        "model": os.getenv("MODEL_NAME", ""),
+        "base_url": os.getenv("OPENAI_BASE_URL", ""),
+        "embedding": embedding,
+        "context": vars(ContextPolicy.from_env()),
+    }
+    result.update(
+        model=configuration["model"],
+        embedding_model=embedding.get("model", ""),
+        embedding_provider=embedding.get("provider", ""),
+        configuration_fingerprint=hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest(),
+    )
+    return result
 
 
 @app.get("/api/refunds")
@@ -1353,6 +1370,12 @@ async def _finalize_chat(
     elif not result["compliance_passed"]:
         response = COMPLIANCE_BLOCKED_REPLY
         order_cards = []
+    knowledge_sources = []
+    if result["compliance_passed"] and not interrupted and result.get("current_agent") == "knowledge_rag":
+        for evidence in sub_results.get("knowledge_rag_context", [])[:3]:
+            source = evidence.get("source")
+            if isinstance(source, str) and source and source in response and source not in knowledge_sources:
+                knowledge_sources.append(source)
     # 回答与引用已在图内组装并检查；此处只持久化、传输，不再追加原始证据。
 
     working_memory.update(
@@ -1377,6 +1400,7 @@ async def _finalize_chat(
         compliance_reason=result["compliance_reason"],
         awaiting_human=interrupted,
         knowledge_decision=knowledge_decision,
+        knowledge_sources=knowledge_sources,
         handoff_required=handoff_required,
         order_cards=order_cards,
         trace_id=get_request_id(),

@@ -127,6 +127,13 @@ def compare(baseline: dict, candidate: dict) -> dict:
     reasons = [
         key for key in COMPARABLE_KEYS if baseline.get(key) != candidate.get(key)
     ]
+    # New live RAG reports identify the actual server configuration, including
+    # endpoint and output/window settings, without exposing its URL or keys.
+    if baseline.get("configuration_fingerprint") or candidate.get("configuration_fingerprint"):
+        if not baseline.get("environment_consistent") or not candidate.get("environment_consistent"):
+            reasons.append("environment_inconsistent")
+        if baseline.get("configuration_fingerprint") != candidate.get("configuration_fingerprint"):
+            reasons.append("configuration_fingerprint")
     baseline_dataset = baseline.get("dataset") or {}
     candidate_dataset = candidate.get("dataset") or {}
     baseline_corpus = baseline.get("corpus") or {}

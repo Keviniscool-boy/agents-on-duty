@@ -1,136 +1,182 @@
+"""Evaluate actual reviewed chat replies; no second retriever or local auth writes."""
+from __future__ import annotations
+
+import argparse
 import asyncio
 import json
+import math
 import os
+from pathlib import Path
+import re
 import sys
 import time
 import uuid
-from pathlib import Path
 
 import httpx
-from dotenv import load_dotenv
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from evaluation.suite import build_report, dataset_info, write_report
 
-from auth.database import create_user
-from auth.security import create_access_token
-from evaluation.metrics import score_case
-from memory.long_term import LongTermMemory
-
-
-load_dotenv(PROJECT_ROOT / ".env")
-API_URL = os.getenv("EVALUATION_API_URL", "http://127.0.0.1:8000")
 CASES_PATH = Path(__file__).with_name("rag_cases.jsonl")
-RESULTS_DIR = Path(__file__).with_name("results")
 
 
-def load_cases() -> list[dict]:
-    return [
-        json.loads(line) for line in CASES_PATH.read_text(encoding="utf-8").splitlines()
-    ]
+def load_cases(path=CASES_PATH):
+    cases = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not cases or len({c["id"] for c in cases}) != len(cases):
+        raise ValueError("evaluation cases must be nonempty with unique IDs")
+    for case in cases:
+        if not case.get("question") or case.get("expected_action") not in {"answer", "refuse", "handoff"}:
+            raise ValueError("invalid evaluation case")
+    return cases
 
 
-def token_for_eval_user() -> str:
-    username = f"rag_eval_{uuid.uuid4().hex[:10]}"
-    user = create_user(username, "rag123456")
-    return create_access_token(user["id"], user["username"])
-
-
-async def main() -> None:
-    cases = load_cases()
-    memory = LongTermMemory()
-    results = []
-
-    # 评测本机服务时不读取系统代理，避免 localhost 请求被代理返回 502。
-    async with httpx.AsyncClient(
-        base_url=API_URL,
-        timeout=120,
-        trust_env=False,
-    ) as client:
-        headers = {"Authorization": f"Bearer {token_for_eval_user()}"}
-
-        for case in cases:
-            started = time.perf_counter()
-            # 与 KnowledgeRAGAgent 保持一致，评测实际线上使用的检索阈值。
-            retrieved = await memory.search(case["question"], top_k=3, min_score=0.55)
-            response = await client.post(
-                "/api/chat",
-                headers=headers,
-                json={
-                    "message": case["question"],
-                    "session_id": f"rag-{case['id']}-{uuid.uuid4().hex[:8]}",
-                },
-            )
-            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-
-            answer = response.json().get("response", "") if response.is_success else ""
-            response_data = response.json() if response.is_success else {}
-            sources = [item.get("source") for item in retrieved]
-            metrics = score_case(case, sources, answer, response_data)
-            answer_correct = all(
-                keyword in answer for keyword in case.get("expected_keywords", [])
-            )
-
-            item = {
-                **case,
-                "retrieved_sources": sources,
-                **metrics,
-                "answer": answer,
-                "answer_correct": answer_correct,
-                "intent": response_data.get("intent", ""),
-                "current_agent": response_data.get("current_agent", ""),
-                "compliance_passed": response_data.get("compliance_passed"),
-                "compliance_reason": response_data.get("compliance_reason", ""),
-                "elapsed_ms": elapsed_ms,
-                "status_code": response.status_code,
-            }
-            results.append(item)
-            print(
-                f"{case['id']}: recall={metrics['recall_at_k']} "
-                f"citation={metrics['citation_correct']} "
-                f"citation_full={metrics['citation_full']} "
-                f"refusal={metrics['refusal_correct']} handoff={metrics['handoff_correct']} "
-                f"answer={answer_correct} latency={elapsed_ms}ms"
-            )
-
-    total = len(results)
-
-    def rate(key: str) -> float:
-        return (
-            round(sum(1 for item in results if item.get(key)) / total * 100, 2)
-            if total
-            else 0.0
-        )
-
-    summary = {
-        "metric": "rag_evaluation_stage4",
-        "total": total,
-        "recall_at_k_percent": rate("recall_at_k"),
-        "citation_correct_rate_percent": rate("citation_correct"),
-        "citation_full_rate_percent": rate("citation_full"),
-        "refusal_accuracy_percent": rate("refusal_correct"),
-        "handoff_accuracy_percent": rate("handoff_correct"),
-        "answer_accuracy_percent": rate("answer_correct"),
-        "results": results,
+def score_response(case, status, data, elapsed_ms, *, error=""):
+    data = data if isinstance(data, dict) else {}
+    answer = data.get("response", "")
+    sources = data.get("knowledge_sources")
+    decision = data.get("knowledge_decision", "")
+    valid = (not error and status == 200 and isinstance(answer, str) and bool(answer.strip())
+             and isinstance(sources, list) and all(isinstance(s, str) and s for s in sources)
+             and data.get("compliance_passed") is True and decision in {"answer", "refuse"})
+    if not valid:
+        error = error or (f"http_{status}" if status != 200 else "invalid_or_degraded_reply")
+    sources = sources if isinstance(sources, list) and all(isinstance(s, str) for s in sources) else []
+    actual_action = "handoff" if data.get("handoff_required") is True else decision
+    expected_source = case.get("expected_source")
+    # These are lexical regression checks, not factual entailment scores.
+    source_match = (any(s.startswith(expected_source + " ") for s in sources) if expected_source else not sources)
+    mentioned_ids = set(re.findall(r"\bPOL-[A-Z0-9-]+\b", answer if isinstance(answer, str) else ""))
+    allowed_ids = {s.split(" ", 1)[0] for s in sources}
+    citation_scope = isinstance(answer, str) and mentioned_ids <= allowed_ids and all(s in answer for s in sources)
+    keywords = case.get("expected_keywords", [])
+    # Synthesizer appends verbatim reference excerpts. Their correct facts must
+    # never hide a wrong generated answer during lexical regression checks.
+    answer_body = answer.split("\n\n参考片段：\n", 1)[0] if isinstance(answer, str) else ""
+    keyword_match = bool(keywords) and all(k in answer_body for k in keywords)
+    action_match = actual_action == case["expected_action"]
+    return {
+        "id": case["id"], "question": case["question"], "status_code": status,
+        "session_id": data.get("session_id", ""), "trace_id": data.get("trace_id", ""),
+        "valid": bool(valid), "error": error, "answer": answer if isinstance(answer, str) else "",
+        "answer_body": answer_body,
+        "reviewed_sources": sources, "knowledge_decision": decision,
+        "current_agent": data.get("current_agent", ""), "elapsed_ms": elapsed_ms,
+        "source_match": bool(valid and source_match), "citation_scope_valid": bool(valid and citation_scope),
+        "action_match": bool(valid and action_match), "keyword_match": bool(valid and keyword_match),
+        "passed": bool(valid and source_match and citation_scope and action_match and keyword_match),
     }
 
-    RESULTS_DIR.mkdir(exist_ok=True)
-    output_path = RESULTS_DIR / "rag-results.json"
-    output_path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+
+def percentile(values, fraction):
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    low, high = math.floor(position), math.ceil(position)
+    return round(ordered[low] + (ordered[high] - ordered[low]) * (position - low), 2)
+
+
+def summarize(rows):
+    valid = [r for r in rows if r["valid"]]
+    latencies = [r["elapsed_ms"] for r in valid]
+    def rate(key):
+        return round(100 * sum(r[key] for r in valid) / len(valid), 2) if valid else None
+    return {
+        "passed": sum(r["passed"] for r in rows), "failed": sum(not r["passed"] for r in rows),
+        "valid_responses": len(valid), "unavailable_or_invalid": len(rows) - len(valid),
+        "source_match_percent": rate("source_match"), "action_match_percent": rate("action_match"),
+        "keyword_match_percent": rate("keyword_match"), "citation_scope_percent": rate("citation_scope_valid"),
+        "latency_samples": len(latencies), "p50_ms": percentile(latencies, .5), "p95_ms": percentile(latencies, .95),
+    }
+
+
+async def evaluate(client, cases, *, repeat=1):
+    async def status_snapshot():
+        try:
+            response = await client.get("/api/knowledge/status")
+            value = response.json()
+            return value if response.status_code == 200 and isinstance(value, dict) else {}
+        except (httpx.HTTPError, ValueError):
+            return {}
+    initial = await status_snapshot()
+    rows = []
+    for iteration in range(repeat):
+        for case in cases:
+            started = time.perf_counter()
+            data, status, error = {}, 0, ""
+            if not initial.get("corpus_fingerprint") or not initial.get("configuration_fingerprint"):
+                error = "provenance_unavailable"
+            else:
+                try:
+                    response = await client.post("/api/chat", json={
+                        "message": case["question"], "session_id": "rag-eval-" + uuid.uuid4().hex,
+                        "message_id": uuid.uuid4().hex,
+                    })
+                    status = response.status_code
+                    data = response.json()
+                except httpx.HTTPError as exc:
+                    error = type(exc).__name__
+                except ValueError:
+                    error = "invalid_json"
+            row = score_response(case, status, data, round((time.perf_counter() - started) * 1000, 2), error=error)
+            row["iteration"] = iteration + 1
+            rows.append(row)
+    final = await status_snapshot()
+    consistent = bool(initial.get("corpus_fingerprint") and initial.get("configuration_fingerprint")) and all(
+        initial.get(key) == final.get(key) for key in ("corpus_fingerprint", "configuration_fingerprint")
     )
-    print(f"\n召回率@k: {summary['recall_at_k_percent']}%")
-    print(f"来源匹配率（初步）: {summary['citation_correct_rate_percent']}%")
-    print(
-        f"完整来源字符串匹配率（非断言级验证）: {summary['citation_full_rate_percent']}%"
-    )
-    print(f"拒答准确率: {summary['refusal_accuracy_percent']}%")
-    print(f"转人工准确率: {summary['handoff_accuracy_percent']}%")
-    print(f"回答关键词命中率: {summary['answer_accuracy_percent']}%")
-    print(f"详细结果: {output_path}")
+    if not consistent:
+        for row in rows:
+            row.update(valid=False, passed=False, error=row["error"] or "evaluation_environment_changed")
+    return rows, initial, final, consistent
+
+
+async def run(args):
+    token = os.getenv("EVALUATION_BEARER_TOKEN")
+    if not token:
+        raise ValueError("set EVALUATION_BEARER_TOKEN for an existing test account")
+    cases = load_cases(args.cases)
+    async with httpx.AsyncClient(
+        base_url=args.api_url, headers={"Authorization": "Bearer " + token},
+        timeout=httpx.Timeout(130, connect=10), trust_env=False,
+    ) as client:
+        rows, initial, final, consistent = await evaluate(client, cases, repeat=args.repeat)
+    expanded = [{**case, "iteration": iteration + 1} for iteration in range(args.repeat) for case in cases]
+    report = build_report("rag", rows, dataset=dataset_info(args.cases, expanded), corpus={
+        "path": "server_loaded_corpus", "sha256": initial.get("corpus_fingerprint", ""),
+        "documents": initial.get("documents", 0),
+    }, extra={
+        "suite_version": "2026.12-rag-reviewed-v2", "model": initial.get("model", ""),
+        "embedding_model": initial.get("embedding_model", ""), "embedding_provider": initial.get("embedding_provider", ""),
+        "configuration_fingerprint": initial.get("configuration_fingerprint", ""),
+        "server_before": initial, "server_after": final, "environment_consistent": consistent,
+        "summary": summarize(rows),
+        "metric_limits": "Lexical/action/source regression only; selected reviewed references, not raw retrieval recall or factual entailment. Latency excludes preflight; no warmup exclusion.",
+    })
+    path = write_report(report, args.output)
+    print(json.dumps(report["summary"], ensure_ascii=False))
+    print(f"report: {path}")
+    return 0 if rows and consistent and all(r["passed"] for r in rows) else 1
+
+
+def main():
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_ROOT / ".env")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api-url", default=os.getenv("EVALUATION_API_URL", "http://127.0.0.1:8000"))
+    parser.add_argument("--cases", type=Path, default=CASES_PATH)
+    parser.add_argument("--output", type=Path, default=Path(__file__).with_name("results") / "rag-results.json")
+    parser.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args()
+    if not 1 <= args.repeat <= 100:
+        parser.error("repeat must be 1..100")
+    try:
+        return asyncio.run(run(args))
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(main())
