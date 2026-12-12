@@ -347,22 +347,20 @@ def api(isolated_db, monkeypatch, tmp_path):
 
     from auth.database import init_database
     import tools.ticket_store as ticket_store
+    from test_chat_delivery import Turns
+    turns = Turns()
+    monkeypatch.setattr(api_main, "mysql_store", turns)
 
     # 使用隔离的账户库和会话记录，避免写入运行中的服务。
     init_database()
     monkeypatch.setattr(ticket_store, "STORE_PATH", tmp_path / "tickets.sqlite3")
 
     class FakeHistory:
-        def __init__(self):
-            self.messages = {}
-
-        async def add_message(self, session_id, role, content, user_id=""):
-            self.messages.setdefault(session_id, []).append(
-                {"role": role, "content": content}
-            )
+        async def refresh_history_cache(self, session_id):
+            pass
 
         async def get_history(self, session_id, last_n=None):
-            return self.messages.get(session_id, [])
+            return turns.get_messages(session_id, last_n or 20)
 
     monkeypatch.setattr(api_main, "short_term_memory", FakeHistory())
     monkeypatch.setattr(api_main, "working_memory", WorkingMemory(redis_url=""))

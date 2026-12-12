@@ -71,15 +71,13 @@ def test_both_auxiliary_failures_still_generate_once_from_actual_search_results(
     (True, "改写后没有引用", []),
     (False, "POL-X v1 §A", []),
 ])
-def test_api_sources_only_include_actual_retrieval_that_survives_final_review(monkeypatch, passed, answer, expected):
+def test_api_sources_only_include_actual_retrieval_that_survives_final_review(finalized_responses, passed, answer, expected):
     import api.main as api
-    monkeypatch.setattr(api, "working_memory", SimpleNamespace(update=lambda *a, **k: None))
-    monkeypatch.setattr(api, "short_term_memory", SimpleNamespace(add_message=AsyncMock()))
     state = {"final_response": answer, "intent": "knowledge_rag", "current_agent": "knowledge_rag",
              "compliance_passed": passed, "compliance_reason": "",
              "sub_results": {"knowledge_rag_context": [{"source": "POL-X v1 §A", "content": "fact"},
                                                         {"source": "POL-OTHER v1 §B", "content": "other"}]}}
-    response = asyncio.run(api._finalize_chat("session", "user", "q", state))
+    response = asyncio.run(api._finalize_chat("session", "user", "q", state, "fixture-message"))
     assert response.knowledge_sources == expected
 
 

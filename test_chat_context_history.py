@@ -10,6 +10,14 @@ import api.main as api_main
 from agents.supervisor import create_supervisor_graph
 
 
+@pytest.fixture(autouse=True)
+def isolated_turn_store(monkeypatch):
+    from unittest.mock import AsyncMock
+    from test_chat_delivery import Turns
+    monkeypatch.setattr(api_main, "mysql_store", Turns())
+    monkeypatch.setattr(api_main.short_term_memory, "refresh_history_cache", AsyncMock())
+
+
 @pytest.mark.parametrize("restart_between_turns", [False, True])
 def test_chat_history_replaces_checkpoint_messages(tmp_path, monkeypatch, restart_between_turns):
     history = []
@@ -71,7 +79,9 @@ def test_model_window_stays_bounded_when_many_human_notices_exist(monkeypatch):
 
     messages = [{"role": "user", "content": f"hot-{i}", "timestamp": "2026-12-01T00:00:00+00:00"} for i in range(20)]
     notices = [{"role": "assistant", "content": f"notice-{i}", "timestamp": "2026-12-02T00:00:00+00:00"} for i in range(25)]
-    monkeypatch.setattr(api_main, "short_term_memory", SimpleNamespace(max_turns=20, get_history=AsyncMock(return_value=messages)))
+    monkeypatch.setattr(api_main, "short_term_memory", SimpleNamespace(
+        max_turns=20, get_history=AsyncMock(return_value=messages), refresh_history_cache=AsyncMock(),
+    ))
     monkeypatch.setattr(api_main, "list_handoff_messages", lambda *a: notices)
     monkeypatch.setattr(api_main, "session_exists", lambda *a: True)
     monkeypatch.setattr(api_main, "user_owns_session", lambda *a: True)

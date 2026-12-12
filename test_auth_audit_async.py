@@ -89,6 +89,7 @@ def test_concurrent_rate_limit_initialization_publishes_one_client(monkeypatch):
 def isolated_storage(tmp_path, monkeypatch):
     import auth.database as auth
     monkeypatch.setattr(auth, "DATABASE_PATH", tmp_path / "auth.db")
+    monkeypatch.setenv("AFTER_SALES_DB_PATH", str(tmp_path / "after-sales.sqlite3"))
     monkeypatch.setenv("JWT_SECRET_KEY", "async-auth-fixture-secret-at-least-32-bytes")
     auth.init_database()
 
@@ -175,6 +176,11 @@ def test_cancelled_local_handoff_waits_for_tool_write(monkeypatch):
 @pytest.mark.parametrize("stage", ["session-list", "history-owner", "exists", "owner", "save-owner"])
 def test_session_storage_keeps_loop_available(monkeypatch, stage):
     block = BlockedStore([] if stage == "session-list" else None if stage == "save-owner" else True)
+    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(
+        get_chat_turn=lambda *a: None,
+        accept_chat_turn=lambda *a: {"status": "pending"},
+    ))
+    monkeypatch.setattr(api, "short_term_memory", SimpleNamespace(refresh_history_cache=AsyncMock()))
     monkeypatch.setattr(api, "session_exists", block if stage == "exists" else lambda *a: True)
     monkeypatch.setattr(api, "user_owns_session", block if stage in {"owner", "history-owner"} else lambda *a: True)
     monkeypatch.setattr(api, "save_session_owner", block if stage == "save-owner" else lambda *a: None)

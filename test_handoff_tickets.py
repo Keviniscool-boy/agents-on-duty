@@ -287,20 +287,9 @@ def test_synthesizer_preserves_business_answer_without_another_model():
     assert result["final_response"] == "业务 Agent 的原始输出"
 
 
-def test_finalize_chat_extracts_order_cards(monkeypatch):
+def test_finalize_chat_extracts_order_cards(finalized_responses):
     """order_list/order_query 的可信结构化结果转成卡片；失败结果与退款单不进入卡片。"""
     import api.main as api_main
-
-    class FakeMemory:
-        def update(self, *args, **kwargs):
-            pass
-
-    class FakeHistory:
-        async def add_message(self, *args, **kwargs):
-            pass
-
-    monkeypatch.setattr(api_main, "working_memory", FakeMemory())
-    monkeypatch.setattr(api_main, "short_term_memory", FakeHistory())
 
     result = {
         "final_response": "查询到你的订单",
@@ -332,6 +321,6 @@ def test_finalize_chat_extracts_order_cards(monkeypatch):
         },
     }
     response = asyncio.run(
-        api_main._finalize_chat("s-1", "user-a", "查询我的订单", result)
+        api_main._finalize_chat("s-1", "user-a", "查询我的订单", result, "fixture-message")
     )
     assert [card["order_id"] for card in response.order_cards] == ["O1", "O3"]
