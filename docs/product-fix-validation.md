@@ -165,7 +165,7 @@
 
 ## 差异改进第五项：工单队列分页与回复可靠送达
 
-验收日期：2026-12-12（America/New_York，UTC 为 12-13）。分支：`feat/ticket-pagination-delivery`，基于已合并 PR #19 的 `4399d5f`。
+验收日期：2026-12-12（America/New_York）。分支：`feat/ticket-pagination-delivery`，基于已合并 PR #19 的 `4399d5f`。
 
 ### 问题与修改
 
