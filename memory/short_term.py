@@ -22,6 +22,7 @@ import redis.asyncio as aioredis
 
 from storage.mysql_store import MySQLUnavailableError, mysql_store
 from storage.network_policy import redis_options, redis_url
+from storage.async_io import call_storage
 
 
 logger = logging.getLogger("memory.short_term")
@@ -149,7 +150,7 @@ class ShortTermMemory:
                 _record_degradation("redis", "mysql")
 
         try:
-            mysql_store.add_message(session_id, user_id, message)
+            await call_storage(mysql_store.add_message, session_id, user_id, message)
         except (MySQLUnavailableError, pymysql.MySQLError) as exc:
             _record_degradation("mysql", "in-process")
             logger.warning("MySQL 写入失败，本条仅存本地副本：%s", exc)
@@ -179,7 +180,7 @@ class ShortTermMemory:
                 _record_degradation("redis", "mysql")
 
         try:
-            messages = mysql_store.get_messages(session_id, count)
+            messages = await call_storage(mysql_store.get_messages, session_id, count)
             if messages:
                 return messages
         except (MySQLUnavailableError, pymysql.MySQLError):
@@ -198,7 +199,7 @@ class ShortTermMemory:
                 self._mark_redis_down()
 
         try:
-            mysql_store.clear_messages(session_id)
+            await call_storage(mysql_store.clear_messages, session_id)
         except (MySQLUnavailableError, pymysql.MySQLError):
             _record_degradation("mysql", "in-process")
 
@@ -206,9 +207,7 @@ class ShortTermMemory:
 
     async def refresh_history_cache(self, session_id: str) -> None:
         """Refresh hot copies after a durable chat-turn transaction."""
-        import asyncio
-
-        messages = await asyncio.to_thread(mysql_store.get_messages, session_id, self.max_turns)
+        messages = await call_storage(mysql_store.get_messages, session_id, self.max_turns)
         self._fallback_store[session_id] = messages
         client = await self._get_redis()
         if client is None:

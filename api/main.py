@@ -65,6 +65,7 @@ from knowledge.service import KnowledgeService
 from langgraph.types import Command
 from storage.mysql_store import MySQLUnavailableError, mysql_store
 from storage.network_policy import redis_options, redis_url
+from storage.async_io import call_storage
 from storage.after_sales import (
     admin_refunds,
     admin_refund_counts,
@@ -1379,7 +1380,8 @@ async def _finalize_chat(
                 knowledge_sources.append(source)
     # 回答与引用已在图内组装并检查；此处只持久化、传输，不再追加原始证据。
 
-    working_memory.update(
+    await call_storage(
+        working_memory.update,
         session_id,
         {
             "user_id": user_id,
@@ -1407,7 +1409,7 @@ async def _finalize_chat(
         trace_id=get_request_id(),
     )
     if message_id:
-        await asyncio.to_thread(
+        await call_storage(
             mysql_store.finish_chat_turn, session_id, user_id, message_id, chat_response.model_dump()
         )
         await short_term_memory.refresh_history_cache(session_id)
@@ -1437,16 +1439,17 @@ async def chat(
     request.session_id = request.session_id or str(uuid.uuid4())
     token = uuid.uuid4().hex
     # 同会话轮锁：并发消息会踩踏暂停线程，这里串行化处理。
-    if not await asyncio.to_thread(claim_session_turn, request.session_id, token):
-        raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
     try:
+        if not await call_storage(claim_session_turn, request.session_id, token):
+            raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
         with trace_scope(
             get_request_id() or uuid.uuid4().hex, current_user["id"], request.session_id
         ):
             return await _chat_locked(request, current_user)
     finally:
         with anyio.CancelScope(shield=True):
-            await asyncio.to_thread(release_session_turn, request.session_id, token)
+            # Token-scoped release also covers cancellation during acquisition.
+            await call_storage(release_session_turn, request.session_id, token)
 
 
 async def _chat_locked(request: ChatRequest, current_user: dict):
@@ -1506,17 +1509,20 @@ async def chat_stream(
     """SSE 流式聊天：实时推送 Agent 处理阶段，最后给 final 事件。"""
     request.session_id = request.session_id or str(uuid.uuid4())
     token = uuid.uuid4().hex
-    if not await asyncio.to_thread(claim_session_turn, request.session_id, token):
-        raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
+    claimed = False
     try:
+        claimed = await call_storage(claim_session_turn, request.session_id, token)
+        if not claimed:
+            raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
         session_id, initial_state, config = await _prepare_chat(request, current_user)
     except BaseException:
         # 用 BaseException：客户端断开（CancelledError）也必须释放轮锁。
         with anyio.CancelScope(shield=True):
             try:
-                await _mark_chat_failed(request, current_user["id"])
+                if claimed:
+                    await _mark_chat_failed(request, current_user["id"])
             finally:
-                await asyncio.to_thread(release_session_turn, request.session_id, token)
+                await call_storage(release_session_turn, request.session_id, token)
         raise
 
     async def event_stream():
@@ -1616,7 +1622,7 @@ async def chat_stream(
                     try:
                         await _mark_chat_failed(request, current_user["id"])
                     finally:
-                        await asyncio.to_thread(release_session_turn, session_id, token)
+                        await call_storage(release_session_turn, session_id, token)
                         cleaned = True
 
         deadline = asyncio.get_running_loop().time() + 120

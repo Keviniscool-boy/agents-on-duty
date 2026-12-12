@@ -17,6 +17,7 @@ from memory.working_memory import WorkingMemory
 from memory.model_context import BudgetedChatModel
 from mcp_client.client import MCPClient
 from tracing.otel_config import trace_agent_call
+from storage.async_io import call_storage
 
 
 class AgentState(TypedDict):
@@ -150,7 +151,7 @@ class SupervisorNode:
     @trace_agent_call("supervisor")
     async def route_decision(self, state: AgentState) -> dict[str, str]:
         session_id = state["session_id"]
-        stored_context = self.working_memory.get_context(session_id)
+        stored_context = await call_storage(self.working_memory.get_context, session_id)
         # 路由只需要固定标签，不把旧回答、自由文本或大段工具结果塞进系统指令。
         context = {key: stored_context[key] for key in ("last_intent", "current_agent")
                    if isinstance(stored_context.get(key), str) and stored_context[key] in ALLOWED_INTENTS}
@@ -166,7 +167,8 @@ class SupervisorNode:
         deterministic_intent = self._deterministic_intent(user_message)
         if deterministic_intent is not None:
             intent = deterministic_intent
-            self.working_memory.update(
+            await call_storage(
+                self.working_memory.update,
                 session_id,
                 {
                     "last_intent": intent,
@@ -203,7 +205,8 @@ class SupervisorNode:
         if intent not in ALLOWED_INTENTS:
             intent = "fallback"
 
-        self.working_memory.update(
+        await call_storage(
+            self.working_memory.update,
             session_id,
             {
                 "last_intent": intent,
