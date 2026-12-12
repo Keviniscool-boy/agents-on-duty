@@ -2,6 +2,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from memory.long_term import EmbeddingUnavailable, LongTermMemory
+from memory.model_context import ContextBudgetExceeded
 from tracing.otel_config import trace_agent_call
 
 
@@ -165,6 +166,8 @@ class KnowledgeRAGAgent:
             response = await self.llm.ainvoke(prompt)
             rewritten = response.content.strip()
             return rewritten or user_message
+        except ContextBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001
             print(f"[KnowledgeRAG] 查询改写失败，回退原始消息: {exc}")
             return user_message

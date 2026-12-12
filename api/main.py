@@ -1,4 +1,5 @@
 import asyncio
+import anyio
 import json
 import logging
 import os
@@ -23,6 +24,10 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from memory.conversation_history import InvalidHistoryCursor, read_history_page
+from memory.model_context import (
+    CONTEXT_LIMIT_MESSAGE, ContextBudgetExceeded, ContextPolicy,
+    reference_message, update_reference_memory,
+)
 from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
 from agents.supervisor import (
     close_checkpoint,
@@ -113,6 +118,20 @@ graph: Any = None
 logger = logging.getLogger(__name__)
 
 
+def _create_chat_model(policy: ContextPolicy, **client_options):
+    # Preserve the Chat Completions contract for OpenAI-compatible providers,
+    # regardless of SDK endpoint heuristics based on model names.
+    return ChatOpenAI(
+        model=os.getenv("MODEL_NAME"),
+        openai_api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
+        temperature=0,
+        use_responses_api=False,
+        **policy.output_options,
+        **client_options,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用启动时初始化共享服务，停机时释放资源。"""
@@ -120,6 +139,7 @@ async def lifespan(app: FastAPI):
 
     # 安全自检（B1）：JWT 密钥缺失直接拒绝启动，禁止使用默认密钥。
     assert_jwt_configured()
+    context_policy = ContextPolicy.from_env()
 
     # MySQL 是兜底存储，启动自检失败则拒绝启动。
     mysql_store.self_check()
@@ -131,12 +151,7 @@ async def lifespan(app: FastAPI):
     )
 
     llm = TracedChatModel(
-        ChatOpenAI(
-            model=os.getenv("MODEL_NAME"),
-            openai_api_key=os.getenv("OPENAI_API_KEY"),
-            base_url=os.getenv("OPENAI_BASE_URL"),
-            temperature=0,
-        ),
+        _create_chat_model(context_policy),
         os.getenv("MODEL_NAME", "") or "chat",
     )
     graph = create_supervisor_graph(
@@ -244,7 +259,7 @@ class AuthResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=16000)
     user_id: str = "anonymous"
     session_id: str | None = None
     message_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
@@ -1253,9 +1268,20 @@ async def _prepare_chat(
         if request.message_id and message.get("message_id") == request.message_id:
             continue
         if message["role"] == "user":
-            history_messages.append(HumanMessage(content=message["content"]))
+            history_messages.append(HumanMessage(content=message["content"], id=message.get("message_id"),
+                                                 response_metadata={"source_timestamp": message.get("timestamp")}))
         elif message["role"] == "assistant":
             history_messages.append(AIMessage(content=message["content"]))
+
+    previous = getattr(state, "values", {}) or {}
+    current_message = HumanMessage(content=request.message, id=request.message_id)
+    references = update_reference_memory(
+        previous.get("reference_memory", {}), [*history_messages, current_message],
+        (previous.get("sub_results") or {}).get("ticket_handler_tool_results", []),
+        current_user["id"], session_id,
+        tool_observed_at=previous.get("turn_started_at", 0),
+    )
+    hint = reference_message(references)
 
     initial_state = {
         # History is rebuilt for each new turn. Replace checkpoint messages so
@@ -1263,12 +1289,15 @@ async def _prepare_chat(
         "messages": [
             RemoveMessage(id=REMOVE_ALL_MESSAGES),
             *history_messages,
-            HumanMessage(content=request.message),
+            *([hint] if hint else []),
+            current_message,
         ],
         "user_id": current_user["id"],
         "username": current_user.get("username", ""),
         "session_id": session_id,
         "client_message_id": request.message_id or "",
+        "reference_memory": references,
+        "turn_started_at": time.time(),
         "intent": "",
         "current_agent": "",
         "final_response": "",
@@ -1391,7 +1420,8 @@ async def chat(
         ):
             return await _chat_locked(request, current_user)
     finally:
-        await asyncio.to_thread(release_session_turn, request.session_id, token)
+        with anyio.CancelScope(shield=True):
+            await asyncio.to_thread(release_session_turn, request.session_id, token)
 
 
 async def _chat_locked(request: ChatRequest, current_user: dict):
@@ -1410,8 +1440,12 @@ async def _chat_locked(request: ChatRequest, current_user: dict):
         return await _finalize_chat(
             session_id, current_user["id"], request.message, result, request.message_id
         )
-    except asyncio.CancelledError:
+    except ContextBudgetExceeded as exc:
         await _mark_chat_failed(request, current_user["id"])
+        raise HTTPException(status_code=413, detail=CONTEXT_LIMIT_MESSAGE) from exc
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            await _mark_chat_failed(request, current_user["id"])
         raise
     except Exception as exc:
         await _mark_chat_failed(request, current_user["id"])
@@ -1453,20 +1487,24 @@ async def chat_stream(
         session_id, initial_state, config = await _prepare_chat(request, current_user)
     except BaseException:
         # 用 BaseException：客户端断开（CancelledError）也必须释放轮锁。
-        await asyncio.to_thread(release_session_turn, request.session_id, token)
+        with anyio.CancelScope(shield=True):
+            try:
+                await _mark_chat_failed(request, current_user["id"])
+            finally:
+                await asyncio.to_thread(release_session_turn, request.session_id, token)
         raise
 
     async def event_stream():
-        yield _sse({"event": "session", "session_id": session_id})
+        yield ({"event": "session", "session_id": session_id})
         if initial_state and "_cached_response" in initial_state:
-            yield _sse({"event": "final", **initial_state["_cached_response"]})
+            yield ({"event": "final", **initial_state["_cached_response"]})
             return
         if initial_state and "_completed_graph" in initial_state:
             response = await _finalize_chat(
                 session_id, current_user["id"], request.message,
                 initial_state["_completed_graph"], request.message_id,
             )
-            yield _sse({"event": "final", **response.model_dump()})
+            yield ({"event": "final", **response.model_dump()})
             return
 
         # A resumed stream emits only remaining nodes; retain earlier tool results
@@ -1488,15 +1526,18 @@ async def chat_stream(
                         continue
                     if delta:
                         merged.update(delta)
-                    yield _sse(
+                    yield (
                         {
                             "event": "status",
                             "node": node_name,
                             "message": NODE_STATUS.get(node_name, node_name),
                         }
                     )
+        except ContextBudgetExceeded:
+            yield ({"event": "error", "code": "context_budget_exceeded", "message": CONTEXT_LIMIT_MESSAGE})
+            return
         except Exception:
-            yield _sse({"event": "error", "message": "Agent 处理失败，请稍后重试"})
+            yield ({"event": "error", "message": "Agent 处理失败，请稍后重试"})
             return
 
         if (
@@ -1504,7 +1545,7 @@ async def chat_stream(
             and "fallback" not in merged
             and not interrupted
         ):
-            yield _sse({"event": "error", "message": "Agent 处理失败，请稍后重试"})
+            yield ({"event": "error", "message": "Agent 处理失败，请稍后重试"})
             return
 
         result = {
@@ -1517,7 +1558,7 @@ async def chat_stream(
             "__interrupt__": interrupted,
         }
         if result["__interrupt__"]:
-            yield _sse(
+            yield (
                 {
                     "event": "status",
                     "node": "human_review",
@@ -1531,35 +1572,49 @@ async def chat_stream(
             result,
             request.message_id,
         )
-        yield _sse({"event": "final", **chat_response.model_dump()})
+        yield ({"event": "final", **chat_response.model_dump()})
 
     async def locked_stream():
         stream = event_stream()
-        # 整体 120s 超时兜底；超时或客户端断开都要释放轮锁。
+        cleaned = False
+
+        async def cleanup():
+            nonlocal cleaned
+            if cleaned:
+                return
+            # Browsers cancel their SSE reader after final. Starlette also cancels
+            # on disconnect, so awaited persistence/release must be shielded.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await stream.aclose()
+                finally:
+                    try:
+                        await _mark_chat_failed(request, current_user["id"])
+                    finally:
+                        await asyncio.to_thread(release_session_turn, session_id, token)
+                        cleaned = True
+
         deadline = asyncio.get_running_loop().time() + 120
         try:
             while True:
                 remaining = max(0, deadline - asyncio.get_running_loop().time())
                 try:
                     with trace_scope(trace_id, current_user["id"], session_id):
-                        event = await asyncio.wait_for(
-                            stream.__anext__(), timeout=remaining
-                        )
+                        event = await asyncio.wait_for(stream.__anext__(), timeout=remaining)
                 except StopAsyncIteration:
                     break
-                yield event
+                if event["event"] in {"final", "error"}:
+                    # A terminal event promises the next turn can start now.
+                    await cleanup()
+                yield _sse(event)
         except asyncio.TimeoutError:
+            await cleanup()
             yield _sse({"event": "error", "message": "Agent 处理超时，请稍后重试"})
         except Exception:
+            await cleanup()
             yield _sse({"event": "error", "message": "回答尚未确认保存，请稍后重试"})
         finally:
-            try:
-                await stream.aclose()
-            finally:
-                try:
-                    await _mark_chat_failed(request, current_user["id"])
-                finally:
-                    await asyncio.to_thread(release_session_turn, session_id, token)
+            await cleanup()
 
     trace_id = get_request_id() or uuid.uuid4().hex
     return StreamingResponse(
