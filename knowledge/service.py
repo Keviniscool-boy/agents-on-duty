@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import date
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -74,12 +77,22 @@ class KnowledgeService:
         return [self._to_hit(document) for document in documents]
 
     def status(self) -> dict:
+        # Fingerprint the loaded corpus, not the evaluator machine's local files.
+        documents = getattr(self.memory, "documents", []) or []
+        payload = {"as_of": date.today().isoformat(), "documents": [
+            {key: document.get(key) for key in ("content", "source", "metadata")}
+            for document in documents
+        ]}
+        fingerprint = hashlib.sha256(json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8")).hexdigest()
         if hasattr(self.memory, "knowledge_status"):
             return {
                 "status": self.memory.knowledge_status(),
-                "documents": len(getattr(self.memory, "documents", []) or []),
+                "documents": len(documents),
+                "corpus_fingerprint": fingerprint,
             }
-        return {"status": "unknown", "documents": 0}
+        return {"status": "unknown", "documents": len(documents), "corpus_fingerprint": fingerprint}
 
     @staticmethod
     def _to_hit(document: dict[str, Any]) -> KnowledgeHit:

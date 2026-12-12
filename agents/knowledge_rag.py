@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
@@ -10,6 +13,8 @@ MIN_ANSWER_SCORE = 0.5
 REFUSAL_MESSAGE = "当前知识库没有相关信息，暂时无法确认。"
 LOW_CONFIDENCE_MESSAGE = "当前知识库没有足够确定的信息，暂时无法确认。"
 HANDOFF_TERMS = ("订单", "物流", "退款", "售后", "会员", "账户", "提现", "发票")
+AUXILIARY_TIMEOUT_SECONDS = 3.0
+logger = logging.getLogger(__name__)
 
 
 def _needs_handoff(user_message: str) -> bool:
@@ -163,13 +168,15 @@ class KnowledgeRAGAgent:
         ]
 
         try:
-            response = await self.llm.ainvoke(prompt)
+            response = await asyncio.wait_for(
+                self.llm.ainvoke(prompt), timeout=AUXILIARY_TIMEOUT_SECONDS,
+            )
             rewritten = response.content.strip()
             return rewritten or user_message
         except ContextBudgetExceeded:
             raise
         except Exception as exc:  # noqa: BLE001
-            print(f"[KnowledgeRAG] 查询改写失败，回退原始消息: {exc}")
+            logger.warning("Knowledge query rewrite unavailable (%s); using original query", type(exc).__name__)
             return user_message
 
     @trace_agent_call("rag_rerank")
@@ -198,7 +205,15 @@ class KnowledgeRAGAgent:
                 )
             ),
         ]
-        response = await self.llm.ainvoke(prompt)
+        try:
+            response = await asyncio.wait_for(
+                self.llm.ainvoke(prompt), timeout=AUXILIARY_TIMEOUT_SECONDS,
+            )
+        except ContextBudgetExceeded:
+            raise
+        except Exception as exc:
+            logger.warning("Knowledge reranking unavailable (%s); using retrieval order", type(exc).__name__)
+            return documents[:top_k]
 
         try:
             indices = [

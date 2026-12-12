@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from tracing.admin_audit import current_trace, record_event
@@ -26,8 +27,8 @@ class TracedChatModel:
         detail = self._model_name
         try:
             return await self._inner.ainvoke(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - re-raised after recording
-            outcome = "error"
+        except (Exception, asyncio.CancelledError) as exc:  # re-raised after recording
+            outcome = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             detail = f"{self._model_name};error={type(exc).__name__}"
             raise
         finally:

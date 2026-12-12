@@ -26,3 +26,11 @@
 {"id":"rag-026","question":"黄金会员可以申请先行退款吗？","expected_source":"POL-MEMBER-001","expected_keywords":["先行退款","人工"],"expected_action":"answer"}
 {"id":"rag-027","question":"特殊商品支持七天无理由退货吗？","expected_source":"POL-AFTER-SPECIAL-001","expected_keywords":["特殊商品","人工"],"expected_action":"answer"}
 {"id":"rag-028","question":"白金会员有什么专属权益？","expected_source":"POL-MEMBER-001","expected_keywords":["专属客服"],"expected_action":"answer"}
+{"id":"rag-029","question":"普通商品签收超过七天有质量问题，应该怎么处理？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["质量","人工"],"expected_action":"answer"}
+{"id":"rag-030","question":"售后申请提交成功是不是代表已经完成退款？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["审核","退款"],"expected_action":"answer"}
+{"id":"rag-031","question":"特殊商品出现质量问题，需要提供哪些证据？","expected_source":"POL-AFTER-SPECIAL-001","expected_keywords":["照片","人工"],"expected_action":"answer"}
+{"id":"rag-032","question":"定制商品可以套用普通商品的无理由退货规则吗？","expected_source":"POL-AFTER-SPECIAL-001","expected_keywords":["定制","不适用"],"expected_action":"answer"}
+{"id":"rag-033","question":"黄金会员申请先行退款还要人工审核吗？","expected_source":"POL-MEMBER-001","expected_keywords":["先行退款","人工"],"expected_action":"answer"}
+{"id":"rag-034","question":"当前演示的先行退款会产生真实退款吗？","expected_source":"POL-MEMBER-001","expected_keywords":["真实","退款"],"expected_action":"answer"}
+{"id":"rag-035","question":"退货政策里没有确定的质量问题最终申请期限怎么办？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["人工"],"expected_action":"answer"}
+{"id":"rag-036","question":"售后政策能保证报销所有运费吗？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["运费","人工"],"expected_action":"answer"}

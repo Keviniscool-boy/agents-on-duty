@@ -93,7 +93,9 @@ def test_knowledge_service_maps_hits():
     assert hit.section == "A"
     assert hit.source == "POL-X v1.0 §A"
     assert hit.retrieval == "hybrid"
-    assert service.status() == {"status": "ready", "documents": 1}
+    status = service.status()
+    assert status["status"] == "ready" and status["documents"] == 1
+    assert len(status["corpus_fingerprint"]) == 64
 
 
 def test_knowledge_api_search(monkeypatch):
