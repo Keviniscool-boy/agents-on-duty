@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agents.supervisor import (
     close_checkpoint,
@@ -54,7 +54,7 @@ from memory.short_term import ShortTermMemory
 from memory.working_memory import WorkingMemory
 from knowledge.service import KnowledgeService
 from langgraph.types import Command
-from storage.mysql_store import mysql_store
+from storage.mysql_store import MySQLUnavailableError, mysql_store
 from storage.after_sales import (
     admin_refunds, admin_refund_counts, admin_business_events,
     apply_refund,
@@ -239,6 +239,7 @@ class ChatRequest(BaseModel):
     message: str
     user_id: str = "anonymous"
     session_id: str | None = None
+    message_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class DecisionRequest(BaseModel):
@@ -877,7 +878,7 @@ def admin_audit(
 async def _prepare_chat(
     request: ChatRequest,
     current_user: dict,
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     """校验会话归属、组装初始状态，chat 与 chat/stream 共用。"""
     if graph is None:
         raise HTTPException(status_code=503, detail="系统正在初始化，请稍候")
@@ -893,19 +894,58 @@ async def _prepare_chat(
     # INSERT OR IGNORE 不会覆盖他人归属；重复校验兜住检查与保存之间的并发窗口。
     if not user_owns_session(session_id, current_user["id"]):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
-    # 三层暂停防护：outbox 未完成 / 会话有待审申请 / 检查点仍有中断点。
     config = {"configurable": {"thread_id": session_id}}
-    if await asyncio.to_thread(has_pending_handoff, session_id, current_user["id"]):
+    saved = None
+    if request.message_id:
+        try:
+            saved = await asyncio.to_thread(
+                mysql_store.get_chat_turn, session_id, current_user["id"], request.message_id
+            )
+        except MySQLUnavailableError as exc:
+            raise HTTPException(status_code=503, detail="消息存储暂不可用，请稍后重试") from exc
+        if saved and saved["content"] != request.message:
+            raise HTTPException(status_code=409, detail="消息编号已用于其他内容，请创建新消息")
+        if saved and saved["status"] == "completed":
+            return session_id, {"_cached_response": saved["response"]}, config
+    state = await graph.aget_state(config) if saved else None
+    values = getattr(state, "values", {})
+    same_turn = bool(saved and values.get("client_message_id") == request.message_id)
+    interrupted = bool(state and any(task.interrupts for task in state.tasks))
+    # A completed or paused turn may have lost only its delivery confirmation.
+    # Recover that confirmation before the guards for a *new* business request.
+    recover_confirmation = same_turn and (interrupted or not state.next)
+    # 三层暂停防护：outbox 未完成 / 会话有待审申请 / 检查点仍有中断点。
+    if not recover_confirmation and await asyncio.to_thread(has_pending_handoff, session_id, current_user["id"]):
         raise HTTPException(status_code=409, detail="人工审核结果正在恢复，请稍后重试")
-    if await asyncio.to_thread(has_pending_refund, session_id, current_user["id"]):
+    if not recover_confirmation and await asyncio.to_thread(has_pending_refund, session_id, current_user["id"]):
         raise HTTPException(status_code=409, detail="会话正在等待人工审核，请在订单售后页面补充信息或撤回申请")
-    state = await graph.aget_state(config)
-    if any(task.interrupts for task in state.tasks):
+    if state is None:
+        state = await graph.aget_state(config)
+    if not recover_confirmation and any(task.interrupts for task in state.tasks):
         raise HTTPException(status_code=409, detail="会话正在等待人工审核，请在订单售后页面补充信息或撤回申请")
+    if request.message_id:
+        try:
+            accepted = await asyncio.to_thread(
+                mysql_store.accept_chat_turn, session_id, current_user["id"],
+                request.message_id, request.message,
+            )
+            if accepted.get("conflict"):
+                raise HTTPException(status_code=409, detail="消息编号已用于其他内容")
+            await short_term_memory.refresh_history_cache(session_id)
+        except MySQLUnavailableError as exc:
+            raise HTTPException(status_code=503, detail="消息尚未确认保存，请使用原消息重试") from exc
+        # Resume a failed node instead of replaying business tools already checkpointed.
+        if same_turn:
+            if recover_confirmation:
+                return session_id, {"_completed_graph": {**values, "__interrupt__": interrupted}}, config
+            if state.next:
+                return session_id, None, config
     history = await _session_history(session_id, current_user["id"])
     history_messages = []
 
     for message in history:
+        if request.message_id and message.get("message_id") == request.message_id:
+            continue
         if message["role"] == "user":
             history_messages.append(HumanMessage(content=message["content"]))
         elif message["role"] == "assistant":
@@ -922,6 +962,7 @@ async def _prepare_chat(
         "user_id": current_user["id"],
         "username": current_user.get("username", ""),
         "session_id": session_id,
+        "client_message_id": request.message_id or "",
         "intent": "",
         "current_agent": "",
         "final_response": "",
@@ -942,6 +983,7 @@ async def _finalize_chat(
     user_id: str,
     user_message: str,
     result: dict[str, Any],
+    message_id: str | None = None,
 ) -> ChatResponse:
     """把图执行结果写入记忆并组装响应，chat 与 chat/stream 共用。"""
     interrupted = bool(result.get("__interrupt__"))
@@ -989,14 +1031,7 @@ async def _finalize_chat(
         user_id=user_id,
     )
 
-    await short_term_memory.add_message(
-        session_id, "user", user_message, user_id=user_id
-    )
-    await short_term_memory.add_message(
-        session_id, "assistant", response, user_id=user_id
-    )
-
-    return ChatResponse(
+    chat_response = ChatResponse(
         response=response,
         session_id=session_id,
         intent=result["intent"],
@@ -1009,6 +1044,26 @@ async def _finalize_chat(
         order_cards=order_cards,
         trace_id=get_request_id(),
     )
+    if message_id:
+        await asyncio.to_thread(
+            mysql_store.finish_chat_turn, session_id, user_id, message_id, chat_response.model_dump()
+        )
+        await short_term_memory.refresh_history_cache(session_id)
+    else:
+        # Compatibility for clients predating stable message IDs.
+        await short_term_memory.add_message(session_id, "user", user_message, user_id=user_id)
+        await short_term_memory.add_message(session_id, "assistant", response, user_id=user_id)
+    return chat_response
+
+
+async def _mark_chat_failed(request: ChatRequest, user_id: str):
+    if not request.message_id:
+        return
+    try:
+        await asyncio.to_thread(mysql_store.fail_chat_turn, request.session_id, user_id, request.message_id)
+        await short_term_memory.refresh_history_cache(request.session_id)
+    except Exception as exc:
+        logger.warning("Chat turn status update unavailable (%s)", type(exc).__name__)
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -1031,22 +1086,27 @@ async def chat(
 
 async def _chat_locked(request: ChatRequest, current_user: dict):
     session_id, initial_state, config = await _prepare_chat(request, current_user)
+    if initial_state and "_cached_response" in initial_state:
+        return ChatResponse(**initial_state["_cached_response"])
 
     try:
-        result = await asyncio.wait_for(graph.ainvoke(initial_state, config=config), timeout=120)
+        result = (
+            initial_state["_completed_graph"]
+            if initial_state and "_completed_graph" in initial_state
+            else await asyncio.wait_for(graph.ainvoke(initial_state, config=config), timeout=120)
+        )
+        return await _finalize_chat(
+            session_id, current_user["id"], request.message, result, request.message_id
+        )
+    except asyncio.CancelledError:
+        await _mark_chat_failed(request, current_user["id"])
+        raise
     except Exception as exc:
+        await _mark_chat_failed(request, current_user["id"])
         raise HTTPException(
             status_code=500,
             detail="Agent 处理失败，请稍后重试",
         ) from exc
-
-    return await _finalize_chat(
-        session_id,
-        current_user["id"],
-        request.message,
-        result,
-    )
-
 
 # 节点名 → 用户可读的处理阶段描述，SSE status 事件使用。
 NODE_STATUS = {
@@ -1085,8 +1145,22 @@ async def chat_stream(
 
     async def event_stream():
         yield _sse({"event": "session", "session_id": session_id})
+        if initial_state and "_cached_response" in initial_state:
+            yield _sse({"event": "final", **initial_state["_cached_response"]})
+            return
+        if initial_state and "_completed_graph" in initial_state:
+            response = await _finalize_chat(
+                session_id, current_user["id"], request.message,
+                initial_state["_completed_graph"], request.message_id,
+            )
+            yield _sse({"event": "final", **response.model_dump()})
+            return
 
-        merged: dict[str, Any] = {}
+        # A resumed stream emits only remaining nodes; retain earlier tool results
+        # and compliance fields from the checkpoint when assembling its response.
+        merged: dict[str, Any] = (
+            dict((await graph.aget_state(config)).values) if initial_state is None else {}
+        )
         interrupted = False
         try:
             async for update in graph.astream(
@@ -1142,6 +1216,7 @@ async def chat_stream(
             current_user["id"],
             request.message,
             result,
+            request.message_id,
         )
         yield _sse({"event": "final", **chat_response.model_dump()})
 
@@ -1160,11 +1235,16 @@ async def chat_stream(
                 yield event
         except asyncio.TimeoutError:
             yield _sse({"event": "error", "message": "Agent 处理超时，请稍后重试"})
+        except Exception:
+            yield _sse({"event": "error", "message": "回答尚未确认保存，请稍后重试"})
         finally:
             try:
                 await stream.aclose()
             finally:
-                await asyncio.to_thread(release_session_turn, session_id, token)
+                try:
+                    await _mark_chat_failed(request, current_user["id"])
+                finally:
+                    await asyncio.to_thread(release_session_turn, session_id, token)
 
     trace_id = get_request_id() or uuid.uuid4().hex
     return StreamingResponse(

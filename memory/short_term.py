@@ -202,3 +202,24 @@ class ShortTermMemory:
             _record_degradation("mysql", "in-process")
 
         self._fallback_store.pop(session_id, None)
+
+    async def refresh_history_cache(self, session_id: str) -> None:
+        """Refresh hot copies after a durable chat-turn transaction."""
+        import asyncio
+
+        messages = await asyncio.to_thread(mysql_store.get_messages, session_id, self.max_turns)
+        self._fallback_store[session_id] = messages
+        client = await self._get_redis()
+        if client is None:
+            return
+        try:
+            key = self._session_key(session_id)
+            async with client.pipeline(transaction=True) as pipe:
+                pipe.delete(key)
+                if messages:
+                    pipe.rpush(key, *[json.dumps(m, ensure_ascii=False) for m in messages])
+                    pipe.expire(key, self.ttl_seconds)
+                await pipe.execute()
+        except Exception:
+            self._mark_redis_down()
+            _record_degradation("redis", "mysql")

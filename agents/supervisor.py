@@ -26,6 +26,7 @@ class AgentState(TypedDict):
     # 认证用户的显示名：写进工单/审计，客服能直接认出客户。
     username: str
     session_id: str
+    client_message_id: str
     final_response: str
     intent: str
     current_agent: str

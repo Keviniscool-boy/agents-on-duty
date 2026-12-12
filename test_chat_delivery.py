@@ -1,0 +1,302 @@
+"""Accepted messages survive agent failure; retries reuse a durable turn."""
+
+import asyncio
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
+
+import api.main as api_main
+from auth.security import get_current_user
+
+
+class Turns:
+    def __init__(self):
+        self.turns = {}
+        self.messages = []
+
+    def get_chat_turn(self, session, user, message_id):
+        return deepcopy(self.turns.get((session, user, message_id)))
+
+    def accept_chat_turn(self, session, user, message_id, content):
+        key = (session, user, message_id)
+        if key not in self.turns:
+            self.turns[key] = {"content": content, "status": "pending", "response": None}
+            self.messages.append({"role": "user", "content": content,
+                                  "message_id": message_id, "status": "pending"})
+        self.turns[key]["status"] = "pending"
+        return self.get_chat_turn(*key)
+
+    def finish_chat_turn(self, session, user, message_id, response):
+        turn = self.turns[(session, user, message_id)]
+        if turn["status"] != "completed":
+            self.messages.append({"role": "assistant", "content": response["response"]})
+        turn.update(status="completed", response=deepcopy(response))
+
+    def fail_chat_turn(self, session, user, message_id):
+        turn = self.turns.get((session, user, message_id))
+        if turn and turn["status"] != "completed":
+            turn["status"] = "failed"
+        for message in self.messages:
+            if message.get("message_id") == message_id and turn:
+                message["status"] = turn["status"]
+
+
+@pytest.fixture
+def delivery(monkeypatch):
+    turns = Turns()
+    graph = SimpleNamespace(aget_state=AsyncMock(return_value=SimpleNamespace(tasks=[], values={}, next=())))
+    memory = SimpleNamespace(
+        refresh_history_cache=AsyncMock(),
+        get_history=AsyncMock(side_effect=lambda *a, **k: deepcopy(turns.messages)),
+        add_message=AsyncMock(),
+    )
+    owners = {}
+    monkeypatch.setattr(api_main, "mysql_store", turns)
+    monkeypatch.setattr(api_main, "graph", graph)
+    monkeypatch.setattr(api_main, "short_term_memory", memory)
+    monkeypatch.setattr(api_main, "working_memory", SimpleNamespace(update=lambda *a, **k: None))
+    monkeypatch.setattr(api_main, "session_exists", lambda s: s in owners)
+    monkeypatch.setattr(api_main, "save_session_owner", lambda s, u: owners.setdefault(s, u))
+    monkeypatch.setattr(api_main, "user_owns_session", lambda s, u: owners.get(s) == u)
+    monkeypatch.setattr(api_main, "has_pending_handoff", lambda *a: False)
+    monkeypatch.setattr(api_main, "has_pending_refund", lambda *a: False)
+    monkeypatch.setattr(api_main, "list_handoff_messages", lambda *a: [])
+    monkeypatch.setattr(api_main, "claim_session_turn", lambda *a: True)
+    monkeypatch.setattr(api_main, "release_session_turn", lambda *a: None)
+
+    def current_user(request: Request):
+        return {"id": request.headers.get("X-Test-User", "u1"), "username": "test"}
+
+    api_main.app.dependency_overrides[get_current_user] = current_user
+    yield turns, graph, TestClient(api_main.app)
+    api_main.app.dependency_overrides.pop(get_current_user, None)
+
+
+def result():
+    return {"final_response": "stored answer", "intent": "fallback", "current_agent": "fallback",
+            "compliance_passed": True, "compliance_reason": "", "sub_results": {}}
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_failure_is_saved_and_retry_is_idempotent(delivery, endpoint):
+    turns, graph, client = delivery
+    calls = []
+
+    async def invoke(*args, **kwargs):
+        assert len(turns.messages) == 1, "user message must be durable before execution"
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise RuntimeError("agent unavailable")
+        return result()
+
+    async def stream(*args, **kwargs):
+        response = await invoke(*args, **kwargs)
+        yield {"synthesize": response}
+
+    graph.ainvoke = invoke
+    graph.astream = stream
+    payload = {"message": "hello", "session_id": "s1", "message_id": "m1"}
+    first = client.post(endpoint, json=payload)
+    if endpoint == "/api/chat":
+        assert first.status_code == 500
+    else:
+        assert '"event": "error"' in first.text
+    history = client.get("/api/history/s1").json()["messages"]
+    assert len(history) == 1
+    assert history[0]["content"] == "hello"
+    assert history[0]["message_id"] == "m1"
+    assert history[0]["status"] == "failed"
+    second = client.post(endpoint, json=payload)
+    assert second.status_code == 200
+    assert "stored answer" in second.text
+    assert len(turns.messages) == 2
+    assert [m.content for m in calls[1]["messages"] if getattr(m, "type", "") == "human"] == ["hello"]
+    # Lost final response / browser retry: replay the saved response without executing tools.
+    third = client.post(endpoint, json=payload)
+    assert third.status_code == 200
+    assert "stored answer" in third.text
+    assert len(calls) == 2
+    assert len(turns.messages) == 2
+
+
+def test_message_id_cannot_change_content_or_owner(delivery):
+    turns, graph, client = delivery
+    graph.ainvoke = AsyncMock(return_value=result())
+    payload = {"message": "hello", "session_id": "s1", "message_id": "m1"}
+    assert client.post("/api/chat", json=payload).status_code == 200
+    assert client.post("/api/chat", json={**payload, "message": "changed"}).status_code == 409
+    assert client.post("/api/chat", json=payload, headers={"X-Test-User": "other"}).status_code == 403
+    assert graph.ainvoke.await_count == 1
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_unavailable_durable_store_prevents_agent_execution(delivery, monkeypatch, endpoint):
+    turns, graph, client = delivery
+    from storage.mysql_store import MySQLUnavailableError
+
+    def unavailable(*args):
+        raise MySQLUnavailableError("test database unavailable")
+
+    graph.ainvoke = AsyncMock()
+    graph.astream = AsyncMock()
+    monkeypatch.setattr(turns, "accept_chat_turn", unavailable)
+    response = client.post(endpoint, json={"message": "hello", "session_id": "s1", "message_id": "m1"})
+    assert response.status_code == 503
+    assert turns.messages == []
+    graph.ainvoke.assert_not_called()
+    graph.astream.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_saved_response_replays_while_refund_is_pending(delivery, monkeypatch, endpoint):
+    turns, graph, client = delivery
+    payload = {"message": "refund", "session_id": "s1", "message_id": "m1"}
+    turns.accept_chat_turn("s1", "u1", "m1", "refund")
+    turns.finish_chat_turn("s1", "u1", "m1", {
+        **api_main.ChatResponse(response="已提交人工审核", session_id="s1", intent="ticket_handler",
+                                current_agent="ticket_handler", compliance_passed=False,
+                                compliance_reason="", awaiting_human=True).model_dump(),
+    })
+    monkeypatch.setattr(api_main, "has_pending_refund", lambda *a: True)
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 200
+    assert "已提交人工审核" in response.text
+    graph.aget_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_retry_recovers_completed_checkpoint_without_running_graph(delivery, endpoint):
+    turns, graph, client = delivery
+    turns.accept_chat_turn("s1", "u1", "m1", "hello")
+    graph.aget_state.return_value = SimpleNamespace(tasks=[], next=(), values={
+        **result(), "client_message_id": "m1",
+    })
+    response = client.post(endpoint, json={"message": "hello", "session_id": "s1", "message_id": "m1"})
+    assert response.status_code == 200
+    assert "stored answer" in response.text
+    assert len(turns.messages) == 2
+
+
+def test_retry_resumes_pending_node_and_keeps_prior_tool_results(delivery):
+    turns, graph, client = delivery
+    turns.accept_chat_turn("s1", "u1", "m1", "orders")
+    order = {"order_id": "o1", "product": "test", "status": "paid", "amount_cents": 100}
+    graph.aget_state.return_value = SimpleNamespace(tasks=[], next=("synthesize",), values={
+        **result(), "client_message_id": "m1",
+        "sub_results": {"ticket_handler_tool_results": [{"tool": "order_query", "result": order}]},
+    })
+
+    async def stream(initial, **kwargs):
+        assert initial is None, "resume a saved node rather than run the whole turn again"
+        yield {"synthesize": {"final_response": "订单已找到"}}
+
+    graph.astream = stream
+    response = client.post("/api/chat/stream", json={"message": "orders", "session_id": "s1", "message_id": "m1"})
+    assert response.status_code == 200
+    saved = turns.get_chat_turn("s1", "u1", "m1")["response"]
+    assert saved["response"] == "订单已找到"
+    assert saved["order_cards"] == [order]
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_retry_recovers_interrupt_confirmation_before_pending_guards(delivery, monkeypatch, endpoint):
+    turns, graph, client = delivery
+    turns.accept_chat_turn("s1", "u1", "m1", "refund")
+    graph.aget_state.return_value = SimpleNamespace(
+        tasks=[SimpleNamespace(interrupts=("review",))], next=("human_review",),
+        values={**result(), "client_message_id": "m1"},
+    )
+    monkeypatch.setattr(api_main, "has_pending_refund", lambda *a: True)
+    response = client.post(endpoint, json={"message": "refund", "session_id": "s1", "message_id": "m1"})
+    assert response.status_code == 200
+    saved = turns.get_chat_turn("s1", "u1", "m1")["response"]
+    assert saved["awaiting_human"] is True
+    assert "人工审核" in saved["response"]
+
+
+def test_disconnect_after_accepting_message_keeps_user_and_releases_lock(delivery, monkeypatch):
+    turns, graph, _ = delivery
+    released = []
+    monkeypatch.setattr(api_main, "release_session_turn", lambda *args: released.append(args))
+
+    async def disconnect():
+        response = await api_main.chat_stream(
+            api_main.ChatRequest(message="hello", session_id="s1", message_id="m1"),
+            {"id": "u1", "username": "test"},
+        )
+        assert '"event": "session"' in await anext(response.body_iterator)
+        await response.body_iterator.aclose()
+
+    asyncio.run(disconnect())
+    assert len(released) == 1
+    assert len(turns.messages) == 1
+    assert turns.get_chat_turn("s1", "u1", "m1")["status"] == "failed"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_retry_after_graph_restart_resumes_without_repeating_business_node(delivery, monkeypatch, tmp_path, streaming):
+    from fastapi import HTTPException
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from agents.supervisor import AgentState
+
+    turns, _, _ = delivery
+    calls = {"business": 0, "answer": 0}
+    order = {"order_id": "o1", "product": "test", "status": "paid", "amount_cents": 100}
+
+    async def business(state):
+        calls["business"] += 1
+        return {"intent": "ticket_handler", "current_agent": "ticket_handler",
+                "sub_results": {"ticket_handler_tool_results": [{"tool": "order_query", "result": order}]}}
+
+    async def answer(state):
+        calls["answer"] += 1
+        if calls["answer"] == 1:
+            raise RuntimeError("answer service unavailable after business node completed")
+        return {"final_response": "订单已找到", "compliance_passed": True, "compliance_reason": ""}
+
+    def build(saver):
+        builder = StateGraph(AgentState)
+        builder.add_node("business", business)
+        builder.add_node("answer", answer)
+        builder.add_edge(START, "business")
+        builder.add_edge("business", "answer")
+        builder.add_edge("answer", END)
+        return builder.compile(checkpointer=saver)
+
+    async def invoke():
+        request = api_main.ChatRequest(message="orders", session_id="s1", message_id="m1")
+        user = {"id": "u1", "username": "test"}
+        if streaming:
+            response = await api_main.chat_stream(request, user)
+            return "".join([event async for event in response.body_iterator])
+        return await api_main._chat_locked(request, user)
+
+    async def exercise():
+        database = str(tmp_path / "restart.sqlite3")
+        async with AsyncSqliteSaver.from_conn_string(database) as saver:
+            monkeypatch.setattr(api_main, "graph", build(saver))
+            if streaming:
+                assert '"event": "error"' in await invoke()
+            else:
+                with pytest.raises(HTTPException) as error:
+                    await invoke()
+                assert error.value.status_code == 500
+        assert len(turns.messages) == 1
+        # Reopen the durable checkpoint and rebuild the graph like a backend restart.
+        async with AsyncSqliteSaver.from_conn_string(database) as saver:
+            monkeypatch.setattr(api_main, "graph", build(saver))
+            response = await invoke()
+            if streaming:
+                assert '"event": "final"' in response
+            else:
+                assert response.order_cards == [order]
+        assert calls == {"business": 1, "answer": 2}
+        assert len(turns.messages) == 2
+        assert turns.get_chat_turn("s1", "u1", "m1")["response"]["order_cards"] == [order]
+
+    asyncio.run(exercise())
