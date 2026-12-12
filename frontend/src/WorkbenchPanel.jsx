@@ -30,7 +30,7 @@ export default function WorkbenchPanel({ user }) {
   const [refunds, setRefunds] = useState([]);
   const [ticketFilter, setTicketFilter] = useState("");
   const [assignment, setAssignment] = useState("all");
-  const ticketQueue = useTicketQueue(`/api/workbench/tickets/page?status=${ticketFilter}&assignment=${assignment}`);
+  const ticketQueue = useTicketQueue(`/api/workbench/tickets/page?status=${ticketFilter}&assignment=${assignment}`, { watch: true });
   const tickets = ticketQueue.tickets;
   const [conversationRefresh, setConversationRefresh] = useState(0);
   const [detail, setDetail] = useState(null);
@@ -169,7 +169,7 @@ export default function WorkbenchPanel({ user }) {
       {notice && <p className="after-sales-notice" role="status">{notice}</p>}
       <nav className="ops-tabs" aria-label="客服队列">
         <button className={queue === "refunds" ? "active" : ""} onClick={() => setQueue("refunds")}>退款申请</button>
-        <button className={queue === "tickets" ? "active" : ""} onClick={() => setQueue("tickets")}>人工工单</button>
+        <button className={queue === "tickets" ? "active" : ""} onClick={() => setQueue("tickets")}>人工工单{ticketQueue.updatesAvailable ? " · 有更新" : ""}</button>
         <button disabled={busy} onClick={() => loadList().catch((err) => setError(err.message))}>刷新</button>
       </nav>
       {queue === "refunds" && <>
@@ -275,6 +275,9 @@ export default function WorkbenchPanel({ user }) {
 
       {queue === "tickets" && <>
         <h3>用户提交的人工工单</h3>
+        <p className="muted">页面可见时自动检查队列更新。</p>
+        {ticketQueue.updatesAvailable && <p className="after-sales-notice" role="status">队列有新工单或状态变化。 <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.refresh}>更新工单列表</button></p>}
+        {ticketQueue.updateError && <p className="error" role="alert">检查队列更新失败：{ticketQueue.updateError}。现有列表保留，稍后自动重试。</p>}
         <div className="after-sales-actions">
           <label>工单状态 <select disabled={busy} value={ticketFilter} onChange={(event) => { setTicketFilter(event.target.value); setSelectedTicket(null); selectedTicketIdRef.current = null; }}>
             <option value="">全部状态</option><option value="pending">待处理</option><option value="processing">处理中</option><option value="resolved">已解决</option>
