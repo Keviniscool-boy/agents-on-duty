@@ -213,7 +213,7 @@ def test_lifespan_starts_when_embedding_index_build_fails(monkeypatch):
     monkeypatch.setattr(api_main, "long_term_memory", memory)
     monkeypatch.setattr(api_main, "assert_jwt_configured", lambda: None)
     monkeypatch.setattr(
-        api_main, "mysql_store", SimpleNamespace(self_check=lambda: None)
+        api_main, "mysql_store", SimpleNamespace(self_check=lambda: None, close=lambda: None)
     )
     monkeypatch.setattr(api_main, "init_database", lambda: None)
     monkeypatch.setattr(api_main, "init_tracer", lambda **kwargs: None)

@@ -6,7 +6,7 @@ import pytest
 import api.main as api
 
 
-@pytest.mark.parametrize("failure", ["graph", "connect", "knowledge", "body", "close", "none"])
+@pytest.mark.parametrize("failure", ["mysql", "init_auth", "model", "graph", "connect", "knowledge", "body", "close", "none"])
 def test_lifespan_releases_acquired_resources_even_when_a_later_step_fails(monkeypatch, failure):
     events = []
     def record(name):
@@ -29,10 +29,12 @@ def test_lifespan_releases_acquired_resources_even_when_a_later_step_fails(monke
         record("graph")
         return object()
     monkeypatch.setattr(api, "assert_jwt_configured", lambda: None)
-    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(self_check=lambda: None))
-    monkeypatch.setattr(api, "init_database", lambda: None)
+    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(
+        self_check=lambda: record("mysql"), close=lambda: record("mysql_close"),
+    ))
+    monkeypatch.setattr(api, "init_database", lambda: record("init_auth"))
     monkeypatch.setattr(api, "init_tracer", lambda **kwargs: None)
-    monkeypatch.setattr(api, "_create_chat_model", lambda policy: object())
+    monkeypatch.setattr(api, "_create_chat_model", lambda policy: record("model"))
     monkeypatch.setattr(api, "create_sqlite_checkpointer", checkpoint)
     monkeypatch.setattr(api, "close_checkpoint", close_checkpoint)
     monkeypatch.setattr(api, "create_supervisor_graph", graph)
@@ -49,8 +51,10 @@ def test_lifespan_releases_acquired_resources_even_when_a_later_step_fails(monke
     else:
         with pytest.raises(RuntimeError, match=failure + " failed"):
             asyncio.run(exercise())
-    assert events.count("checkpoint_close") == 1
-    assert events.count("close") == (0 if failure == "graph" else 1)
+    assert events.count("mysql_close") == 1
+    assert events[-1] == "mysql_close"
+    assert events.count("checkpoint_close") == (0 if failure in {"mysql", "init_auth", "model"} else 1)
+    assert events.count("close") == (0 if failure in {"mysql", "init_auth", "model", "graph"} else 1)
     if "close" in events:
         assert events.index("close") < events.index("checkpoint_close")
     assert api.graph is None
@@ -67,7 +71,7 @@ def test_actual_mcp_and_checkpoint_close_and_reopen_across_lifespans(monkeypatch
     monkeypatch.setattr(supervisor, "_CHECKPOINT_CONN", None)
     monkeypatch.setattr(api, "mcp_client", client)
     monkeypatch.setattr(api, "assert_jwt_configured", lambda: None)
-    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(self_check=lambda: None))
+    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(self_check=lambda: None, close=lambda: None))
     monkeypatch.setattr(api, "init_database", lambda: None)
     monkeypatch.setattr(api, "init_tracer", lambda **kwargs: None)
     monkeypatch.setattr(api, "_create_chat_model", lambda policy: object())

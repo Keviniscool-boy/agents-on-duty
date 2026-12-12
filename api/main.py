@@ -145,21 +145,17 @@ async def lifespan(app: FastAPI):
     assert_jwt_configured()
     context_policy = ContextPolicy.from_env()
 
-    # MySQL 是兜底存储，启动自检失败则拒绝启动。
-    mysql_store.self_check()
-
-    init_database()
-
-    init_tracer(
-        otlp_endpoint=os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
-    )
-
-    llm = TracedChatModel(
-        _create_chat_model(context_policy),
-        os.getenv("MODEL_NAME", "") or "chat",
-    )
     try:
         async with AsyncExitStack() as resources:
+            # Register before self-check: partial startup can already open pool connections.
+            resources.push_async_callback(call_storage, mysql_store.close)
+            await call_storage(mysql_store.self_check)
+            await call_storage(init_database)
+            init_tracer(otlp_endpoint=os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+            llm = TracedChatModel(
+                _create_chat_model(context_policy),
+                os.getenv("MODEL_NAME", "") or "chat",
+            )
             checkpoint = await create_sqlite_checkpointer()
             resources.push_async_callback(close_checkpoint)
             graph = create_supervisor_graph(
