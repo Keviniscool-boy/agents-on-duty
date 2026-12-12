@@ -49,6 +49,9 @@
 | 聊天 XSS 注入 | 前端 node --test（先转义后白名单渲染） | `frontend/src/markdown.test.js` |
 | 后端挂起导致前端永久等待 | 浏览器实测（docker pause）+ 看门狗逻辑 | 连接期 20s / 流期静默 90s 中止并提示重试 |
 | 订单结构化数据缺失时编造 | 单元测试（仅透传可信工具结果） | `test_handoff_tickets.py::test_finalize_chat_extracts_order_cards` |
+| Agent 失败后原文丢失 / 重试重复写入 | 双端点 API 测试 + 真实 MySQL 事务回滚测试 | `test_chat_delivery.py`、`test_chat_turn_store.py` |
+| 后端重启后重试重复执行已完成节点 | 真实 AsyncSqliteSaver 重建图，覆盖同步与 SSE | `test_chat_delivery.py::test_retry_after_graph_restart_resumes_without_repeating_business_node` |
+| SSE 提前结束却被视为成功 | 前端流协议测试 | `frontend/src/chatDelivery.test.js` |
 
 ## 版本化评测
 

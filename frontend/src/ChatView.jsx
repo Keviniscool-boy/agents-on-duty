@@ -7,6 +7,7 @@ import {
 } from "react";
 import { API_URL, api, logout, INTENT_CLASS, INTENT_LABELS } from "./api.js";
 import { renderSafeMarkdown, plainText } from "./markdown.js";
+import { readChatStream } from "./chatDelivery.js";
 import AfterSales from "./AfterSales.jsx";
 import WorkbenchPanel from "./WorkbenchPanel.jsx";
 import AdminPanel from "./AdminPanel.jsx";
@@ -178,7 +179,6 @@ export default function ChatView({ user, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState("");
-  const [failedMessage, setFailedMessage] = useState("");
   const [showOps, setShowOps] = useState(false);
   const [showAfterSales, setShowAfterSales] = useState(false);
   const [showWorkbench, setShowWorkbench] = useState(false);
@@ -187,6 +187,8 @@ export default function ChatView({ user, onLogout }) {
   const [showNav, setShowNav] = useState(false);
   const [streamStatus, setStreamStatus] = useState("");
   const messagesEndRef = useRef(null);
+  const sendingRef = useRef(false);
+  const historyVersionRef = useRef(0);
 
   const refreshSessions = useCallback(async () => {
     const data = await api("/api/sessions");
@@ -194,6 +196,8 @@ export default function ChatView({ user, onLogout }) {
   }, []);
 
   const loadHistory = useCallback(async (id) => {
+    if (sendingRef.current) return;
+    const version = ++historyVersionRef.current;
     setShowAfterSales(false);
     setShowWorkbench(false);
     setShowNav(false);
@@ -201,12 +205,13 @@ export default function ChatView({ user, onLogout }) {
     setError("");
     try {
       const data = await api(`/api/history/${id}`);
+      if (version !== historyVersionRef.current) return;
       setSessionId(id);
       setMessages(data.messages || []);
     } catch (err) {
-      setError(err.message);
+      if (version === historyVersionRef.current) setError(err.message);
     } finally {
-      setLoadingHistory(false);
+      if (version === historyVersionRef.current) setLoadingHistory(false);
     }
   }, []);
 
@@ -221,15 +226,18 @@ export default function ChatView({ user, onLogout }) {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, streamStatus]);
 
-  async function sendMessage(message, { isRetry = false } = {}) {
+  async function sendMessage(message, { messageId } = {}) {
     message = (message ?? "").trim();
-    if (!message || busy) return;
+    if (!message || sendingRef.current || loadingHistory) return;
+    sendingRef.current = true;
+    const id = messageId || crypto.randomUUID();
+    const requestSession = sessionId;
     setInput("");
     setError("");
-    setFailedMessage("");
     setBusy(true);
-    // 失败重试不再重复追加用户气泡（失败时本轮消息已保留在界面上）。
-    if (!isRetry) setMessages((old) => [...old, { role: "user", content: message }]);
+    setMessages((old) => messageId
+      ? old.map((item) => item.message_id === id ? { ...item, status: "pending" } : item)
+      : [...old, { role: "user", content: message, message_id: id, status: "pending" }]);
     setStreamStatus("正在连接...");
     // 连接/流式看门狗：后端无响应或流中断时主动中止，
     // 避免界面永远停在"正在连接"而没有任何错误与重试入口。
@@ -249,7 +257,7 @@ export default function ChatView({ user, onLogout }) {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, session_id: sessionId }),
+        body: JSON.stringify({ message, session_id: requestSession, message_id: id }),
         signal: controller.signal,
       });
       responseReceived = true;
@@ -264,53 +272,34 @@ export default function ChatView({ user, onLogout }) {
         throw new Error(data.detail || "请求失败，请稍后重试");
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let finished = false;
-
-      while (!finished) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      const data = await readChatStream(response.body, setStreamStatus, () => {
         lastActivity = Date.now();
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split("\n\n");
-        buffer = parts.pop();
-        for (const part of parts) {
-          if (!part.startsWith("data: ")) continue;
-          const data = JSON.parse(part.slice(6));
-          if (data.event === "status") {
-            setStreamStatus(data.message);
-          } else if (data.event === "final") {
-            finished = true;
-            setMessages((old) => [
-              ...old,
-              {
-                role: "assistant",
-                content: data.response,
-                meta: {
-                  current_agent: data.current_agent,
-                  intent: data.intent,
-                  compliance_passed: data.compliance_passed,
-                  compliance_reason: data.compliance_reason,
-                  awaiting_human: data.awaiting_human,
-                  order_cards: data.order_cards || [],
-                },
-              },
-            ]);
-          } else if (data.event === "error") {
-            throw new Error(data.message || "Agent processing failed");
-          }
-        }
-      }
-      await refreshSessions();
+      });
+      setMessages((old) => [
+        ...old.map((item) => item.message_id === id ? { ...item, status: "completed" } : item),
+        {
+          role: "assistant",
+          content: data.response,
+          meta: {
+            current_agent: data.current_agent,
+            intent: data.intent,
+            compliance_passed: data.compliance_passed,
+            compliance_reason: data.compliance_reason,
+            awaiting_human: data.awaiting_human,
+            order_cards: data.order_cards || [],
+          },
+        },
+      ]);
+      // A session-list error must not turn a confirmed answer into a failed send.
+      refreshSessions().catch(() => setError("回复已保存，会话列表暂时无法刷新"));
     } catch (err) {
       // 流式失败：保留本轮用户消息，明确报错并提供重试入口。
       const timedOut = err?.name === "AbortError";
-      setFailedMessage(message);
+      setMessages((old) => old.map((item) => item.message_id === id ? { ...item, status: "failed" } : item));
       setError(timedOut ? "连接超时或中断，请点击重试" : err.message || "请求失败，请稍后重试");
     } finally {
       clearInterval(watchdog);
+      sendingRef.current = false;
       setBusy(false);
       setStreamStatus("");
     }
@@ -322,6 +311,9 @@ export default function ChatView({ user, onLogout }) {
   }
 
   function newConversation() {
+    if (sendingRef.current) return;
+    ++historyVersionRef.current;
+    setLoadingHistory(false);
     setShowAfterSales(false);
     setShowWorkbench(false);
     setShowNav(false);
@@ -425,7 +417,7 @@ export default function ChatView({ user, onLogout }) {
         <aside className="sidebar">
           <div className="side-heading">
             <span>我的会话</span>
-            <button className="icon-button" title="新建会话" onClick={newConversation}>
+            <button className="icon-button" title="新建会话" onClick={newConversation} disabled={busy}>
               +
             </button>
           </div>
@@ -434,6 +426,7 @@ export default function ChatView({ user, onLogout }) {
               !sessions.some((item) => item.session_id === sessionId) ? "active" : ""
             }`}
             onClick={newConversation}
+            disabled={busy}
           >
             <span className="session-title">{currentTitle}</span>
             <span>当前会话</span>
@@ -446,6 +439,7 @@ export default function ChatView({ user, onLogout }) {
                 }`}
                 key={session.session_id}
                 onClick={() => loadHistory(session.session_id)}
+                disabled={busy}
               >
                 <span className="session-title">{plainText(session.title) || "历史会话"}</span>
                 <span>{new Date(session.created_at).toLocaleDateString("zh-CN")}</span>
@@ -505,6 +499,16 @@ export default function ChatView({ user, onLogout }) {
                     {message.role === "assistant" && (
                       <TraceChips meta={message.meta} />
                     )}
+                    {message.role === "user" && message.message_id &&
+                      ["failed", "pending"].includes(message.status) && !busy && (
+                      <div className="muted">
+                        尚未确认回复
+                        <button className="text-button retry-button" disabled={loadingHistory}
+                          onClick={() => sendMessage(message.content, { messageId: message.message_id })}>
+                          重试此消息
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
@@ -539,21 +543,13 @@ export default function ChatView({ user, onLogout }) {
                 }
               }}
             />
-            <button className="send-button" disabled={busy || !input.trim()} title="发送">
+            <button className="send-button" disabled={busy || loadingHistory || !input.trim()} title="发送">
               ↑
             </button>
           </form>
           {error && (
             <div className="composer-error" role="alert">
               <p className="error">{error}</p>
-              {failedMessage && !busy && (
-                <button
-                  className="text-button retry-button"
-                  onClick={() => sendMessage(failedMessage, { isRetry: true })}
-                >
-                  重试上一条
-                </button>
-              )}
             </div>
           )}
           <p className="chat-footnote">

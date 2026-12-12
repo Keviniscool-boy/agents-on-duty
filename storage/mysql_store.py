@@ -193,6 +193,23 @@ class MySQLStore:
                 )
                 """
             )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    session_id VARCHAR(64) NOT NULL,
+                    message_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                    user_id VARCHAR(64) NOT NULL,
+                    content MEDIUMTEXT NOT NULL,
+                    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                    user_row_id BIGINT NULL,
+                    assistant_row_id BIGINT NULL,
+                    response_json JSON NULL,
+                    PRIMARY KEY (session_id, message_id),
+                    UNIQUE KEY idx_turn_user_row (user_row_id),
+                    UNIQUE KEY idx_turn_assistant_row (assistant_row_id)
+                )
+                """
+            )
 
     @staticmethod
     def _now() -> str:
@@ -405,6 +422,98 @@ class MySQLStore:
 
     # ---------- 短期记忆 ----------
 
+    @contextmanager
+    def _transaction_cursor(self):
+        with self._cursor() as cursor:
+            connection = self._get_conn()
+            connection.begin()
+            try:
+                yield cursor
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def get_chat_turn(self, session_id: str, user_id: str, message_id: str):
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT content, status, response_json FROM chat_turns "
+                "WHERE session_id = %s AND user_id = %s AND message_id = %s",
+                (session_id, user_id, message_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return {"content": row[0], "status": row[1],
+                "response": json.loads(row[2]) if row[2] else None}
+
+    def accept_chat_turn(self, session_id: str, user_id: str, message_id: str, content: str):
+        """Commit the turn and original user message atomically before any tools run."""
+        with self._transaction_cursor() as cursor:
+            cursor.execute(
+                "INSERT IGNORE INTO chat_turns (session_id, message_id, user_id, content) "
+                "VALUES (%s, %s, %s, %s)",
+                (session_id, message_id, user_id, content),
+            )
+            created = cursor.rowcount == 1
+            cursor.execute(
+                "SELECT user_id, content, status FROM chat_turns "
+                "WHERE session_id = %s AND message_id = %s FOR UPDATE",
+                (session_id, message_id),
+            )
+            owner, original, status = cursor.fetchone()
+            if owner != user_id or original != content:
+                return {"conflict": True}
+            if created:
+                cursor.execute(
+                    "INSERT INTO short_term_messages (session_id, user_id, role, content, created_at) "
+                    "VALUES (%s, %s, 'user', %s, %s)",
+                    (session_id, user_id, content, self._now()),
+                )
+                row_id = cursor.lastrowid
+                cursor.execute(
+                    "UPDATE chat_turns SET user_row_id = %s WHERE session_id = %s AND message_id = %s",
+                    (row_id, session_id, message_id),
+                )
+            elif status != "completed":
+                cursor.execute(
+                    "UPDATE chat_turns SET status = 'pending' "
+                    "WHERE session_id = %s AND message_id = %s", (session_id, message_id),
+                )
+        return self.get_chat_turn(session_id, user_id, message_id)
+
+    def finish_chat_turn(self, session_id: str, user_id: str, message_id: str, response: dict):
+        """Save the answer and replayable response in the same transaction."""
+        with self._transaction_cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM chat_turns "
+                "WHERE session_id = %s AND user_id = %s AND message_id = %s FOR UPDATE",
+                (session_id, user_id, message_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise ValueError("Chat turn was not accepted")
+            if row[0] == "completed":
+                return
+            cursor.execute(
+                "INSERT INTO short_term_messages (session_id, user_id, role, content, created_at) "
+                "VALUES (%s, %s, 'assistant', %s, %s)",
+                (session_id, user_id, response["response"], self._now()),
+            )
+            cursor.execute(
+                "UPDATE chat_turns SET status = 'completed', assistant_row_id = %s, response_json = %s "
+                "WHERE session_id = %s AND user_id = %s AND message_id = %s",
+                (cursor.lastrowid, json.dumps(response, ensure_ascii=False), session_id, user_id, message_id),
+            )
+
+    def fail_chat_turn(self, session_id: str, user_id: str, message_id: str):
+        with self._cursor() as cursor:
+            cursor.execute(
+                "UPDATE chat_turns SET status = 'failed' "
+                "WHERE session_id = %s AND user_id = %s AND message_id = %s AND status != 'completed'",
+                (session_id, user_id, message_id),
+            )
+
     def add_message(
         self,
         session_id: str,
@@ -431,19 +540,23 @@ class MySQLStore:
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT role, content, created_at FROM short_term_messages
-                WHERE session_id = %s ORDER BY id DESC LIMIT %s
+                SELECT m.role, m.content, m.created_at, t.message_id, t.status
+                FROM short_term_messages m
+                LEFT JOIN chat_turns t ON t.user_row_id = m.id
+                WHERE m.session_id = %s ORDER BY m.id DESC LIMIT %s
                 """,
                 (session_id, last_n),
             )
             rows = cursor.fetchall()
         return [
-            {"role": role, "content": content, "timestamp": str(created_at)}
-            for role, content, created_at in reversed(rows)
+            {"role": role, "content": content, "timestamp": str(created_at),
+             **({"message_id": message_id, "status": turn_status} if message_id else {})}
+            for role, content, created_at, message_id, turn_status in reversed(rows)
         ]
 
     def clear_messages(self, session_id: str) -> None:
-        with self._cursor() as cursor:
+        with self._transaction_cursor() as cursor:
+            cursor.execute("DELETE FROM chat_turns WHERE session_id = %s", (session_id,))
             cursor.execute(
                 "DELETE FROM short_term_messages WHERE session_id = %s",
                 (session_id,),

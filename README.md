@@ -159,7 +159,7 @@ flowchart TD
 
 | 数据 | 第一选择 | 兜底 | 寿命 |
 |---|---|---|---|
-| 对话历史 | Redis（30 min TTL） | MySQL → 进程内 | 短期 |
+| 对话历史读取 | Redis（30 min TTL） | MySQL → 进程内 | 缓存短期，MySQL 原文持久化 |
 | 路由 / 合规上下文 | Redis（24 h TTL） | MySQL → 进程内 | 会话级 |
 | 用户账户、会话归属 | SQLite | — | 永久 |
 | LangGraph 断点 | AsyncSqliteSaver | 启动失败 | 持久化不可用时拒绝启动 |
@@ -169,6 +169,7 @@ flowchart TD
 - MySQL 是兜底数据源 → **硬依赖**，启动自检失败直接拒绝启动
 - Redis 是热缓存 → 运行中不可达时尝试 MySQL，再退进程内；内存兜底不跨进程或重启
 - 所有落 MySQL 的上下文都带 `user_id` / `session_id`，可审计
+- 新版网页先保存消息再执行 Agent；失败后可从历史会话重试，已保存的回复直接返回，不重复执行。消息未确认入库时会明确报错。
 
 #### 并发与多副本（A6/A7，已支持）
 
@@ -205,7 +206,7 @@ evaluation/      8 个端到端评测脚本 + locust 压测
 <details>
 <summary><b>为什么 MySQL 是启动硬依赖，Redis 却允许挂？</b></summary>
 <br>
-启动时 `self_check` 要求 MySQL 可用。运行中 Redis 读写失败会尝试 MySQL；若 MySQL 此时也失败，部分上下文暂存在进程内，重启后会丢失。
+启动时 `self_check` 要求 MySQL 可用。运行中 Redis 读写失败会尝试 MySQL；若 MySQL 此时也失败，部分上下文暂存在进程内，重启后会丢失。新版网页的消息提交要求 MySQL 确认入库，未确认时返回 503，不执行 Agent。
 <br><br><code>storage/mysql_store.py → self_check</code>
 </details>
 

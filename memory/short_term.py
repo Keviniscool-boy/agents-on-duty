@@ -13,6 +13,7 @@
 
 import json
 import logging
+import os
 import time
 from datetime import datetime
 
@@ -54,11 +55,15 @@ class ShortTermMemory:
 
     def __init__(
         self,
-        redis_url: str = "redis://localhost:6379/0",
+        redis_url: str | None = None,
         max_turns: int = 20,
         ttl_seconds: int = 1800,
     ):
-        self.redis_url = redis_url
+        # Explicit arguments override deployment config; localhost is for local runs.
+        self.redis_url = (
+            redis_url if redis_url is not None
+            else os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        )
         self.max_turns = max_turns
         self.ttl_seconds = ttl_seconds
         self.redis = None
@@ -197,3 +202,24 @@ class ShortTermMemory:
             _record_degradation("mysql", "in-process")
 
         self._fallback_store.pop(session_id, None)
+
+    async def refresh_history_cache(self, session_id: str) -> None:
+        """Refresh hot copies after a durable chat-turn transaction."""
+        import asyncio
+
+        messages = await asyncio.to_thread(mysql_store.get_messages, session_id, self.max_turns)
+        self._fallback_store[session_id] = messages
+        client = await self._get_redis()
+        if client is None:
+            return
+        try:
+            key = self._session_key(session_id)
+            async with client.pipeline(transaction=True) as pipe:
+                pipe.delete(key)
+                if messages:
+                    pipe.rpush(key, *[json.dumps(m, ensure_ascii=False) for m in messages])
+                    pipe.expire(key, self.ttl_seconds)
+                await pipe.execute()
+        except Exception:
+            self._mark_redis_down()
+            _record_degradation("redis", "mysql")
