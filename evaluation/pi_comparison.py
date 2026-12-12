@@ -1,9 +1,8 @@
-"""Compare the Pi knowledge agent with the LangGraph RAG baseline.
+"""对比实验知识智能体与现有检索问答基线。
 
-Both sides read the same policy corpus through the Python knowledge service.
-The comparison is intentionally conservative: Pi is only recommended for wider
-use when it clearly wins on citation quality without latency/cost/failure
-regressions.
+双方通过同一个知识服务读取同一套政策语料。对比判定刻意保守：
+只有当实验方案在引用质量上明显胜出、且时延/成本/失败率都没有
+退化时，才建议扩大使用范围。
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ class RunnerResult:
 
 
 class SubprocessPiRunner:
-    """Runs ``experiments/pi_knowledge_agent`` via its JSON CLI."""
+    """以子进程方式调用实验子项目的命令行，读取其结构化输出。"""
 
     def __init__(self, command: list[str] | None = None, env: dict | None = None):
         self.command = command or ["node", str(PI_DIR / "dist" / "index.js")]
@@ -77,7 +76,9 @@ class SubprocessPiRunner:
         if payload is None:
             return RunnerResult(
                 latency_ms=latency_ms,
-                error=(completed.stderr or completed.stdout or "invalid JSON output").strip()[:500],
+                error=(
+                    completed.stderr or completed.stdout or "invalid JSON output"
+                ).strip()[:500],
             )
         cost_known = bool(payload.get("cost_known", False))
         return RunnerResult(
@@ -93,7 +94,7 @@ class SubprocessPiRunner:
 
 
 class LangGraphRagRunner:
-    """In-process baseline using the existing KnowledgeRAGAgent."""
+    """进程内基线：复用现有的检索问答智能体。"""
 
     def __init__(self):
         from langchain_core.messages import HumanMessage
@@ -122,10 +123,12 @@ class LangGraphRagRunner:
         started = time.perf_counter()
         try:
             result = asyncio.run(
-                self.agent.process({
-                    "messages": [self._HumanMessage(content=question)],
-                    "sub_results": {},
-                })
+                self.agent.process(
+                    {
+                        "messages": [self._HumanMessage(content=question)],
+                        "sub_results": {},
+                    }
+                )
             )
         except Exception as exc:  # noqa: BLE001 - reported as a failure result
             return RunnerResult(
@@ -142,7 +145,11 @@ class LangGraphRagRunner:
 
 def load_cases(limit: int | None = None) -> list[dict]:
     path = EVALUATION_DIR / "rag_cases.jsonl"
-    cases = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    cases = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     return cases[:limit] if limit else cases
 
 
@@ -158,28 +165,30 @@ def evaluate_runners(cases: list[dict], rag_runner, pi_runner) -> list[dict]:
         pi = pi_runner.run(case["question"])
         rag_metrics = score_case(case, rag.sources, rag.answer, {})
         pi_metrics = score_case(case, pi.sources, pi.answer, {})
-        results.append({
-            "id": case["id"],
-            "question": case["question"],
-            "rag": {
-                **rag.__dict__,
-                **rag_metrics,
-                "answer_correct": _answer_correct(case, rag.answer),
-            },
-            "pi": {
-                **pi.__dict__,
-                **pi_metrics,
-                "answer_correct": _answer_correct(case, pi.answer),
-            },
-        })
+        results.append(
+            {
+                "id": case["id"],
+                "question": case["question"],
+                "rag": {
+                    **rag.__dict__,
+                    **rag_metrics,
+                    "answer_correct": _answer_correct(case, rag.answer),
+                },
+                "pi": {
+                    **pi.__dict__,
+                    **pi_metrics,
+                    "answer_correct": _answer_correct(case, pi.answer),
+                },
+            }
+        )
     return results
 
 
 def _side_summary(results: list[dict], side: str) -> dict:
     rows = [item[side] for item in results]
     total = len(rows) or 1
-    # Failed requests are reported separately and excluded from quality scores:
-    # an empty answer/sources would otherwise silently drag the denominator.
+    # 失败请求单独统计并排除在质量分之外：
+    # 否则空回答/空引用会悄悄拉低分母，掩盖真实质量差异。
     valid_rows = [row for row in rows if not row.get("error")]
     valid_total = len(valid_rows) or 1
     known_costs = [
@@ -190,11 +199,21 @@ def _side_summary(results: list[dict], side: str) -> dict:
     cost_known = bool(rows) and len(known_costs) == len(rows)
     return {
         "valid_cases": len(valid_rows),
-        "answer_accuracy": round(sum(1 for row in valid_rows if row["answer_correct"]) / valid_total, 4),
-        "citation_accuracy": round(sum(1 for row in valid_rows if row.get("citation_correct")) / valid_total, 4),
-        "citation_full_accuracy": round(sum(1 for row in valid_rows if row.get("citation_full")) / valid_total, 4),
-        "refusal_accuracy": round(sum(1 for row in valid_rows if row.get("refusal_correct")) / valid_total, 4),
-        "median_latency_ms": round(median([row["latency_ms"] for row in valid_rows]) if valid_rows else 0.0, 2),
+        "answer_accuracy": round(
+            sum(1 for row in valid_rows if row["answer_correct"]) / valid_total, 4
+        ),
+        "citation_accuracy": round(
+            sum(1 for row in valid_rows if row.get("citation_correct")) / valid_total, 4
+        ),
+        "citation_full_accuracy": round(
+            sum(1 for row in valid_rows if row.get("citation_full")) / valid_total, 4
+        ),
+        "refusal_accuracy": round(
+            sum(1 for row in valid_rows if row.get("refusal_correct")) / valid_total, 4
+        ),
+        "median_latency_ms": round(
+            median([row["latency_ms"] for row in valid_rows]) if valid_rows else 0.0, 2
+        ),
         "cost_usd": round(sum(known_costs), 6) if cost_known else None,
         "cost_known": cost_known,
         "cost_unknown_cases": len(rows) - len(known_costs),
@@ -207,7 +226,7 @@ DECISION_BASIS = "citation_full_string_match_only"
 
 
 def decide(pi: dict, rag: dict, comparison: dict, max_cost_usd: float = 0.05) -> dict:
-    """Only recommend expanding Pi when it clearly wins without regressions."""
+    """只有实验方案明显胜出且无退化时，才建议扩大其使用范围。"""
     if not pi.get("valid_cases") or not rag.get("valid_cases"):
         return {
             "expand_pi": False,
@@ -250,15 +269,21 @@ def summarize(results: list[dict]) -> dict:
     pi = _side_summary(results, "pi")
     cost_delta = (
         round(pi["cost_usd"] - rag["cost_usd"], 6)
-        if pi.get("cost_known") and rag.get("cost_known")
-        and pi.get("cost_usd") is not None and rag.get("cost_usd") is not None
+        if pi.get("cost_known")
+        and rag.get("cost_known")
+        and pi.get("cost_usd") is not None
+        and rag.get("cost_usd") is not None
         else None
     )
     comparison = {
         "answer_delta": round(pi["answer_accuracy"] - rag["answer_accuracy"], 4),
         "citation_delta": round(pi["citation_accuracy"] - rag["citation_accuracy"], 4),
-        "citation_full_delta": round(pi["citation_full_accuracy"] - rag["citation_full_accuracy"], 4),
-        "latency_delta_ms": round(pi["median_latency_ms"] - rag["median_latency_ms"], 2),
+        "citation_full_delta": round(
+            pi["citation_full_accuracy"] - rag["citation_full_accuracy"], 4
+        ),
+        "latency_delta_ms": round(
+            pi["median_latency_ms"] - rag["median_latency_ms"], 2
+        ),
         "cost_delta_usd": cost_delta,
         "failure_delta": round(pi["failure_rate"] - rag["failure_rate"], 4),
     }

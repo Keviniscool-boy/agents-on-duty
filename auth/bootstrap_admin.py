@@ -1,4 +1,4 @@
-"""Promote an existing account using local administrative access."""
+"""用本地管理手段把既有账号提升为管理员。"""
 
 import argparse
 from pathlib import Path
@@ -11,7 +11,9 @@ from auth.database import init_database, set_user_role
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Grant administrator role to an existing local account")
+    parser = argparse.ArgumentParser(
+        description="Grant administrator role to an existing local account"
+    )
     parser.add_argument("username")
     args = parser.parse_args()
     init_database()
