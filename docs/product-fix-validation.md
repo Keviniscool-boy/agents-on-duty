@@ -257,3 +257,26 @@
 - 改写、重排默认仍保留，没有用离线替身测试证明可移除它们。单次耗时和少量样例不能代替真实模型的 p50/p95；不统计提供商真实计费。
 - 指纹不是跨请求冻结快照，也不能发现供应商在同一模型别名后的静默升级。知识状态 unknown 仍不是检索已就绪。SQLite 单机与既有依赖/短测试密钥告警保留；本轮全量没有观察到 aiosqlite 线程关闭告警，不声明其已修复。
 - 浏览器与脚本只在临时容器及临时数据库写入验收数据，未向真实用户会话添加数据；容器及临时凭据在验收后移除。远程 CI 与合并状态以对应 PR Checks 和 Git 历史为准。
+
+## 差异改进第八项：服务启动失败与关闭异常的资源回收
+
+验收日期：2026-12-12（America/New_York）。分支：`fix/service-lifecycle`，基于已合并 PR #22 的 `6849282`。
+
+### 问题与修改
+
+- 原 lifespan 仅在正常 yield 后关闭 MCP/checkpoint；图构建、MCP 连接、知识加载、运行主体或 MCP 关闭异常会跳过部分清理。修改前新增 6 个场景中 5 个失败、正常退出 1 个通过。
+- 使用 AsyncExitStack，在 checkpoint 成功创建后立即登记关闭，在 MCP connect 前登记关闭以清理部分连接；逆序释放，MCP 关闭抛错也继续释放 checkpoint，最终清空 graph。
+- MCP stdio 的 AnyIO 作用域由 lifespan 任务持有，清理仍在原任务和作用域顺序内执行，没有额外套一个可能破坏退出顺序的取消作用域。
+
+### 验证证据
+
+- 新文件 `test_service_lifecycle.py` 共 8 项通过：6 个故障/正常场景及 2 个真实 MCP/SQLite 场景。后者各运行 3 次正常/主体异常启停，每次实际 list_tools，并用真实 AsyncSqliteSaver 保存、重开和读取 checkpoint，最终单独重连读取值为 3。
+- 隔离 MySQL 8 / Python 3.12 完整 pytest：351 项通过，无失败、无跳过。只用测试凭据与临时数据库，没有复制真实 `.env`。测试结束进程检查无遗留 order_server.py 子进程。
+- Compose 重建并启动 app 后 `/health` HTTP 200，status 为 unknown（未执行知识检索探测）。前端未改动，未重复界面验收。
+- 测试运行存在依赖弃用、短测试 JWT、PyMySQL 重连及 TestClient Cookie 用法告警；本轮未观察到历史 aiosqlite 线程关闭告警。
+
+### 验证边界
+
+- 验证范围是 MCP/checkpoint 的已获取资源回收与 SQLite checkpoint 重开，不是备份恢复演练、所有资源生命周期修复或强杀进程时的清理保证。
+- 真实模型供应商此前的 404、真实质量/延迟基线及 SQLite 单机限制仍保留。健康端点 200 不等于 embedding/模型已可用。
+- 测试容器及临时源代码归档在验收后删除，保留实际 Compose 服务；远程 CI 与合并状态以 PR Checks 和 Git 历史为准。

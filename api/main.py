@@ -8,7 +8,7 @@ import sqlite3
 import time
 import uuid
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -155,32 +155,36 @@ async def lifespan(app: FastAPI):
         _create_chat_model(context_policy),
         os.getenv("MODEL_NAME", "") or "chat",
     )
-    graph = create_supervisor_graph(
-        llm,
-        long_term_memory,
-        working_memory,
-        mcp_client,
-        checkpointer=await create_sqlite_checkpointer(),
-    )
+    try:
+        async with AsyncExitStack() as resources:
+            checkpoint = await create_sqlite_checkpointer()
+            resources.push_async_callback(close_checkpoint)
+            graph = create_supervisor_graph(
+                llm,
+                long_term_memory,
+                working_memory,
+                mcp_client,
+                checkpointer=checkpoint,
+            )
 
-    await mcp_client.connect()
+            # Register before connecting so partially entered MCP transports also close.
+            resources.push_async_callback(mcp_client.close)
+            await mcp_client.connect()
 
-    count = await long_term_memory.load_knowledge_base(
-        str(PROJECT_ROOT / "knowledge_base")
-    )
-    if count:
-        # load_knowledge_base 已在内部落盘，这里不再重复 save。
-        print(f"Loaded and saved {count} knowledge chunks")
-    elif long_term_memory.index_build_failed:
-        print("Knowledge index update failed; previous index retained")
-    else:
-        print(f"Loaded {len(long_term_memory.documents)} persisted knowledge chunks")
+            count = await long_term_memory.load_knowledge_base(
+                str(PROJECT_ROOT / "knowledge_base")
+            )
+            if count:
+                # load_knowledge_base 已在内部落盘，这里不再重复 save。
+                print(f"Loaded and saved {count} knowledge chunks")
+            elif long_term_memory.index_build_failed:
+                print("Knowledge index update failed; previous index retained")
+            else:
+                print(f"Loaded {len(long_term_memory.documents)} persisted knowledge chunks")
 
-    yield
-
-    await mcp_client.close()
-    await close_checkpoint()
-    graph = None
+            yield
+    finally:
+        graph = None
 
 
 app = FastAPI(
