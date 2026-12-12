@@ -738,22 +738,28 @@ async def _resume_handoff(refund_id: str, actor_id: str = "") -> dict:
     校验失败或图执行失败都释放租约回 pending（可重试），成功则写入答复
     并标记 done。只恢复与本退款单、本用户匹配的检查点。
     """
-    event = await asyncio.to_thread(claim_handoff, refund_id)
-    if not event:
-        return {"resumed": False, "response": "", "pending": False}
-    if event["status"] == "done":
-        return {"resumed": True, "response": event["response"], "pending": False}
-    if event.get("error"):
-        return {"resumed": False, "response": "", "pending": True}
-    token = event["claimed_at"]
+    event = None
     session_token = uuid.uuid4().hex
-    session_locked = False
+
+    def claim_event():
+        nonlocal event
+        # Retain a late claim even if cancellation prevents the await returning it.
+        event = claim_handoff(refund_id)
+
     try:
+        await call_storage(claim_event)
+        if not event:
+            return {"resumed": False, "response": "", "pending": False}
+        if event["status"] == "done":
+            return {"resumed": True, "response": event["response"], "pending": False}
+        if event.get("error"):
+            return {"resumed": False, "response": "", "pending": True}
+        token = event["claimed_at"]
         if graph is None or not await call_storage(
             user_owns_session, event["session_id"], event["user_id"]
         ):
             raise RuntimeError("Session unavailable or owner mismatch")
-        session_locked = await asyncio.to_thread(
+        session_locked = await call_storage(
             claim_session_turn, event["session_id"], session_token
         )
         if not session_locked:
@@ -802,18 +808,21 @@ async def _resume_handoff(refund_id: str, actor_id: str = "") -> dict:
                     else values
                 )
         response = result.get("final_response") or "人工审核已完成。"
-        if not await asyncio.to_thread(finish_handoff, event["id"], token, response):
+        if not await call_storage(finish_handoff, event["id"], token, response):
             raise RuntimeError("Resume lease expired")
         return {"resumed": True, "response": response, "pending": False}
     except Exception as exc:
-        await asyncio.to_thread(release_handoff, event["id"], token)
         logger.warning("Handoff resume deferred (%s)", type(exc).__name__)
         return {"resumed": False, "response": "", "pending": True}
     finally:
-        if session_locked:
-            await asyncio.to_thread(
-                release_session_turn, event["session_id"], session_token
-            )
+        if event and event["status"] == "running" and not event.get("error"):
+            with anyio.CancelScope(shield=True):
+                try:
+                    # Token-scoped even if acquisition was cancelled before returning.
+                    await call_storage(release_session_turn, event["session_id"], session_token)
+                finally:
+                    # No-op after finish: done stays done and is never counted as a failure.
+                    await call_storage(release_handoff, event["id"], event["claimed_at"])
 
 
 async def _session_history(session_id: str, user_id: str, last_n: int | None = None):
@@ -1057,9 +1066,9 @@ async def retry_handoff_preparation(
     if graph is None:
         raise HTTPException(status_code=503, detail="人工审核流程暂不可用")
     token = uuid.uuid4().hex
-    if not await asyncio.to_thread(claim_session_turn, session_id, token):
-        raise HTTPException(status_code=409, detail="会话正在处理中，请稍后重试")
     try:
+        if not await call_storage(claim_session_turn, session_id, token):
+            raise HTTPException(status_code=409, detail="会话正在处理中，请稍后重试")
         config = {"configurable": {"thread_id": session_id}}
         state = await graph.aget_state(config)
         if (state.values or {}).get("user_id") != review["user_id"]:
@@ -1104,7 +1113,8 @@ async def retry_handoff_preparation(
             raise HTTPException(status_code=409, detail="未能建立人工审核暂停点")
         return {"prepared": True, "reused": False}
     finally:
-        await asyncio.to_thread(release_session_turn, session_id, token)
+        with anyio.CancelScope(shield=True):
+            await call_storage(release_session_turn, session_id, token)
 
 
 @app.post("/api/admin/users/role")
