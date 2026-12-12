@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 
 TREES = ("data", "vector_store", "knowledge_base")
 FORMAT = 1
+DATABASE_PATHS = {"AUTH_DATABASE_PATH": "/app/data/app.db",
+                  "AFTER_SALES_DB_PATH": "/app/data/after_sales.sqlite3"}
 
 
 class RecoveryError(RuntimeError):
@@ -46,6 +48,14 @@ def digest(path):
 
 def root_fingerprint(root):
     return hashlib.sha256(os.path.normcase(str(root.resolve())).encode()).hexdigest()
+
+
+def database_layout(env):
+    result = {}
+    for name, default in DATABASE_PATHS.items():
+        path = PurePosixPath(env.get(name) or default)
+        result[name] = str(path if path.is_absolute() else PurePosixPath("/app") / path)
+    return result
 
 
 def safe_files(root):
@@ -126,7 +136,9 @@ def verify(source):
             if sqlite_file(path):
                 check_sqlite(path)
         if not all(isinstance(manifest.get(k), str) and manifest[k]
-                   for k in ("source_root", "project", "commit", "mysql_container", "app_image")):
+                   for k in ("source_root", "project", "commit", "mysql_container", "app_image", "database")):
+            raise ValueError()
+        if not isinstance(manifest.get("database_layout"), dict) or set(manifest["database_layout"]) != set(DATABASE_PATHS):
             raise ValueError()
         return manifest
     except (OSError, ValueError, KeyError, TypeError):
@@ -182,6 +194,10 @@ class Compose:
     def commit(self):
         return run(["git", "-C", str(self.root), "rev-parse", "HEAD"]).decode().strip()
 
+    def image(self):
+        name = self.config["services"]["app"].get("image") or self.project + "-app"
+        return run(["docker", "image", "inspect", name, "--format", "{{.Id}}"]).decode().strip()
+
 
 def backup(stack, destination):
     destination = Path(destination)
@@ -224,7 +240,8 @@ def backup(stack, destination):
                         "created_at": datetime.now(timezone.utc).isoformat(),
                         "source_root": root_fingerprint(stack.root), "project": stack.project,
                         "commit": stack.commit(), "mysql_container": mysql["Id"],
-                        "app_image": app["Image"], "files": inventory(stage)}
+                        "app_image": app["Image"], "database_layout": database_layout(env),
+                        "database": env.get("MYSQL_DATABASE", "smart_cs"), "files": inventory(stage)}
             (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             verify(stage)
             stage.rename(destination)
@@ -245,6 +262,12 @@ def restore(stack, source):
         raise RecoveryError("Restore requires a different checkout and Compose project.")
     if stack.commit() != manifest["commit"]:
         raise RecoveryError("Checkout commit must match the backup before restore.")
+    if stack.image() != manifest["app_image"]:
+        raise RecoveryError("Target app image must match the backup image; load/tag that image first.")
+    target_env = stack.config["services"]["app"].get("environment", {})
+    if (database_layout(target_env) != manifest["database_layout"]
+            or target_env.get("MYSQL_DATABASE", "smart_cs") != manifest["database"]):
+        raise RecoveryError("Target database names/paths must match the backup.")
     if stack.running() & {"app", "frontend", "redis"}:
         raise RecoveryError("Stop target app/frontend/redis; only target MySQL may run.")
     mysql = stack.container("mysql")

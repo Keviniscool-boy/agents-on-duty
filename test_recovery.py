@@ -21,7 +21,8 @@ def make_bundle(root):
     (root / "mysql.sql").write_text("CREATE TABLE history(id INT);", encoding="utf-8")
     manifest = {"format": 1, "complete": True, "source_root": "original-root",
                 "project": "original", "commit": "test-commit", "mysql_container": "source-mysql",
-                "app_image": "source-image", "files": r.inventory(root)}
+                "app_image": "source-image", "database": "smart_cs",
+                "database_layout": r.database_layout({}), "files": r.inventory(root)}
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
@@ -35,12 +36,16 @@ class FakeStack:
         self.mysql_id = "target-mysql"
         self.tables = b"0\n"
         self.has_redis = False
+        self.config = {"services": {"app": {"environment": {}}}}
 
     def running(self):
         return self.running_services
 
     def commit(self):
         return "test-commit"
+
+    def image(self):
+        return "source-image"
 
     def container(self, name):
         return {"Id": self.mysql_id}
@@ -110,7 +115,7 @@ def test_verify_rejects_invalid_bundle_before_restore(prepared, damage):
     assert not (stack.root / "data").exists()
 
 
-@pytest.mark.parametrize("reason", ["same-project", "same-root", "version", "running", "same-mysql", "data", "index", "corpus", "mysql", "redis"])
+@pytest.mark.parametrize("reason", ["same-project", "same-root", "version", "image", "layout", "running", "same-mysql", "data", "index", "corpus", "mysql", "redis"])
 def test_restore_refuses_unsafe_target_without_import(prepared, reason):
     source, stack = prepared
     if reason == "same-project":
@@ -121,6 +126,10 @@ def test_restore_refuses_unsafe_target_without_import(prepared, reason):
         (source / "manifest.json").write_text(json.dumps(manifest))
     elif reason == "version":
         stack.commit = lambda: "different"
+    elif reason == "image":
+        stack.image = lambda: "different-image"
+    elif reason == "layout":
+        stack.config["services"]["app"]["environment"]["AUTH_DATABASE_PATH"] = "/app/data/different.db"
     elif reason == "running":
         stack.running_services.add("app")
     elif reason == "same-mysql":
