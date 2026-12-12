@@ -244,6 +244,10 @@ def test_finalize_chat_exposes_handoff_decision(monkeypatch):
         "compliance_reason": "",
         "sub_results": {"knowledge_decision": "refuse", "handoff_required": True},
     }
+    # 引用/转人工提示在检查前组装；API 不再追加未检查的文本。
+    from agents.synthesizer import SynthesizerAgent
+
+    result.update(asyncio.run(SynthesizerAgent(None).process(result)))
     response = asyncio.run(api_main._finalize_chat("session", "user", "问题", result))
     assert response.knowledge_decision == "refuse"
     assert response.handoff_required is True

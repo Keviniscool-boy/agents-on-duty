@@ -13,6 +13,9 @@ from tracing.otel_config import compliance_violation_codes, trace_agent_call
 
 logger = logging.getLogger(__name__)
 
+# 拦截后的固定回复。保留 compliance_passed=False，避免将拦截伪装成原答案通过。
+COMPLIANCE_BLOCKED_REPLY = "抱歉，该回答未通过合规审查，暂时无法提供详细信息。"
+
 # 合规 LLM 检查超时：超时后按规则检查结果继续，不阻塞对话。
 COMPLIANCE_LLM_TIMEOUT_SECONDS = float(
     os.getenv("COMPLIANCE_LLM_TIMEOUT_SECONDS", "15")

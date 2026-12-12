@@ -257,8 +257,8 @@ def test_synthesizer_passes_through_fixed_reply():
     assert result["final_response"] == fixed
 
 
-def test_synthesizer_still_rewrites_business_answers():
-    """非固定话术的业务回答仍由合成节点整理（这里验证会调用模型）。"""
+def test_synthesizer_preserves_business_answer_without_another_model():
+    """业务回答直接进入最终检查，合成节点不再额外生成回答。"""
     from agents.synthesizer import SynthesizerAgent
 
     class CountingLLM:
@@ -282,8 +282,8 @@ def test_synthesizer_still_rewrites_business_answers():
             }
         )
     )
-    assert llm.calls == 1
-    assert result["final_response"] == "整理后的回答"
+    assert llm.calls == 0
+    assert result["final_response"] == "业务 Agent 的原始输出"
 
 
 def test_finalize_chat_extracts_order_cards(monkeypatch):

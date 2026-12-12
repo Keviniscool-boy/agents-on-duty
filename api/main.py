@@ -21,6 +21,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
+from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
 from agents.supervisor import (
     close_checkpoint,
     create_sqlite_checkpointer,
@@ -1214,18 +1215,9 @@ async def _finalize_chat(
         # 最终答复由客服决定后的恢复流程写入会话历史。
         response = "您的退款申请已提交人工审核，客服处理后将继续为您跟进。"
     elif not result["compliance_passed"]:
-        response = "抱歉，该回答未通过合规审查，暂时无法提供详细信息。"
-    elif result.get("current_agent") == "knowledge_rag":
-        evidence = sub_results.get("knowledge_rag_context", [])
-        references = [
-            f"{item['source']}：{item['content']}"
-            for item in evidence[:3]
-            if item.get("source") and item.get("content")
-        ]
-        if references:
-            response += "\n\n参考片段：\n" + "\n".join(references)
-        if handoff_required:
-            response += "\n\n如需人工协助，请联系人工客服或提交工单。"
+        response = COMPLIANCE_BLOCKED_REPLY
+        order_cards = []
+    # 回答与引用已在图内组装并检查；此处只持久化、传输，不再追加原始证据。
 
     working_memory.update(
         session_id,
@@ -1331,6 +1323,7 @@ NODE_STATUS = {
     "rewrite": "正在根据合规反馈重写回答",
     "human_review": "已转人工审核，等待客服处理",
     "synthesize": "正在整理最终回答",
+    "compliance_blocked": "回答未通过检查，已使用安全提示",
 }
 
 

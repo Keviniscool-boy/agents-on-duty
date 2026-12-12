@@ -7,7 +7,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
-from agents.compliance_checker import ComplianceCheckerAgent
+from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY, ComplianceCheckerAgent
 from agents.fallback import FallbackAgent
 from agents.knowledge_rag import KnowledgeRAGAgent
 from agents.synthesizer import SynthesizerAgent
@@ -214,11 +214,14 @@ class SupervisorNode:
 
 
 def route_after_compliance(state: AgentState) -> str:
-    """合规通过或重试耗尽后进入合成；否则带反馈重写。"""
+    """检查后直接发送；人工决定不交由模型改写，失败则拦截。"""
     if state.get("compliance_passed", False):
-        return "synthesize"
-    if state.get("compliance_retries", 0) >= MAX_COMPLIANCE_RETRIES:
-        return "synthesize"
+        return END
+    if (
+        state.get("handoff_decision")
+        or state.get("compliance_retries", 0) >= MAX_COMPLIANCE_RETRIES
+    ):
+        return "compliance_blocked"
     return "rewrite"
 
 
@@ -379,6 +382,9 @@ def create_supervisor_graph(
     graph.add_node("rewrite", rewriter.process)
     graph.add_node("human_review", HumanReviewNode().process)
     graph.add_node("synthesize", synthesizer.process)
+    graph.add_node(
+        "compliance_blocked", lambda state: {"final_response": COMPLIANCE_BLOCKED_REPLY}
+    )
 
     graph.set_entry_point("supervisor_route")
     graph.add_conditional_edges(
@@ -391,25 +397,26 @@ def create_supervisor_graph(
         },
     )
 
-    graph.add_edge("knowledge_rag", "compliance_checker")
+    graph.add_edge("knowledge_rag", "synthesize")
     # 退款流程绕过合规：建单到持久化中断之间不再有模型调用，杜绝申请搁浅；
-    # 该链路所有用户可见文本均为固定话术，恢复后经 synthesize 收尾。
+    # 暂停提示为固定话术；恢复后先组装答复，再统一接受合规检查。
     graph.add_conditional_edges(
         "ticket_handler",
         lambda state: (
-            "human_review" if state.get("pending_handoff") else "compliance_checker"
+            "human_review" if state.get("pending_handoff") else "synthesize"
         ),
-        {"human_review": "human_review", "compliance_checker": "compliance_checker"},
+        {"human_review": "human_review", "synthesize": "synthesize"},
     )
-    graph.add_edge("fallback", "compliance_checker")
+    graph.add_edge("fallback", "synthesize")
     graph.add_conditional_edges(
         "compliance_checker",
         route_after_compliance,
-        {"synthesize": "synthesize", "rewrite": "rewrite"},
+        {END: END, "compliance_blocked": "compliance_blocked", "rewrite": "rewrite"},
     )
     graph.add_edge("rewrite", "compliance_checker")
     graph.add_edge("human_review", "synthesize")
-    graph.add_edge("synthesize", END)
+    graph.add_edge("synthesize", "compliance_checker")
+    graph.add_edge("compliance_blocked", END)
 
     return graph.compile(
         checkpointer=checkpointer or _get_checkpointer(),
