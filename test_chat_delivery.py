@@ -82,6 +82,38 @@ def result():
 
 
 @pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+@pytest.mark.parametrize("rewrite_passes", [True, False])
+def test_real_graph_delivers_only_reviewed_text(delivery, monkeypatch, endpoint, rewrite_passes):
+    """真实图 → 同步/SSE → 持久化：不能在检查后再拼回敏感引用。"""
+    import json
+    from test_final_response_compliance import PASS, ScriptedLLM, knowledge_graph
+
+    turns, _, client = delivery
+    unsafe = "请联系 13800138000。"
+    safe = "请通过官方渠道办理退货。"
+    llm = ScriptedLLM([safe, PASS] if rewrite_passes else [unsafe, unsafe])
+    graph = knowledge_graph(monkeypatch, llm, [{"source": "退货政策", "content": unsafe}])
+    monkeypatch.setattr(api_main, "graph", graph)
+    response = client.post(endpoint, json={"message": "退款政策", "session_id": "final-review", "message_id": "review-1"})
+    assert response.status_code == 200
+    if endpoint.endswith("/stream"):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert not any(event["event"] == "error" for event in events)
+        body = next(event for event in events if event["event"] == "final")
+        assert "13800138000" not in response.text
+    else:
+        body = response.json()
+    assert body["compliance_passed"] is rewrite_passes
+    assert "13800138000" not in body["response"]
+    assert turns.messages[-1]["content"] == body["response"]
+    if rewrite_passes:
+        assert body["response"] == safe
+    else:
+        from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
+        assert body["response"] == COMPLIANCE_BLOCKED_REPLY
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
 def test_failure_is_saved_and_retry_is_idempotent(delivery, endpoint):
     turns, graph, client = delivery
     calls = []

@@ -36,7 +36,7 @@ def _compliance_reply(passed: bool) -> str:
 
 
 class FakeLLM:
-    """严格按调用顺序回放响应：工具调用 → 小结 → 合规 → 合成。
+    """严格按调用顺序回放响应：工具调用 → 恢复后动态备注合规。
 
     响应必须用 AIMessage：ticket_handler 会把第一轮响应塞回
     messages 再喂给 LLM，非 BaseMessage 对象会炸序列化。
@@ -97,7 +97,6 @@ def _refund_llm(
                     }
                 ],
             ),
-            AIMessage(content="已为您提交退款申请，等待人工审核。"),
             AIMessage(content=_compliance_reply(True)),
             AIMessage(content=final_reply),
         ]
@@ -141,7 +140,7 @@ def _pause_graph(order_id: str, session_id: str | None = None, checkpointer=None
 
 
 def test_refund_request_pauses_graph_for_human_review(isolated_db):
-    """Agent 创建待审核退款单 → 合规通过 → 图暂停在 human_review。"""
+    """Agent 创建待审核退款单 → 直接暂停在 human_review。"""
     order = _order_for()
     graph, config, session_id = _pause_graph(order["order_id"])
 
@@ -228,7 +227,8 @@ def test_reject_decision_produces_rejection(isolated_db):
             config=config,
         )
     )
-    assert "拒绝" in result["final_response"] or "未通过" in result["final_response"]
+    assert result["compliance_passed"] is True
+    assert result["final_response"] == "人工审核未通过。 客服说明：超过演示规则"
     assert svc.list_refunds("user-a")[0]["status"] == "rejected"
 
 
@@ -261,7 +261,8 @@ def test_need_info_keeps_refund_pending_and_ticket_processing(isolated_db):
             config=config,
         )
     )
-    assert "补充" in resumed["final_response"]
+    assert resumed["compliance_passed"] is True
+    assert resumed["final_response"] == "人工审核需要您补充信息。 客服说明：请提供商品照片"
     with svc._connect() as db:
         ticket_status = db.execute(
             "SELECT status FROM refund_tickets WHERE refund_id = ?", (refund["id"],)

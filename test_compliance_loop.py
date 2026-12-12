@@ -119,7 +119,7 @@ def _rule_check_sequence(results):
 
 
 def test_compliance_loop_exhausts_retries_then_falls_back(monkeypatch):
-    """合规始终不通过：重写 MAX_COMPLIANCE_RETRIES 次后由合成节点降级。"""
+    """合规始终不通过：重写 MAX_COMPLIANCE_RETRIES 次后由拦截节点降级。"""
     from agents.compliance_checker import ComplianceCheckerAgent
 
     monkeypatch.setattr(
@@ -132,11 +132,10 @@ def test_compliance_loop_exhausts_retries_then_falls_back(monkeypatch):
     assert result["sub_results"]["rewrite_attempts"] == MAX_COMPLIANCE_RETRIES
     assert result["sub_results"]["compliance"]["passed"] is False
     assert result["current_agent"] == "fallback"
-    # 合规重试耗尽后保留 fallback 节点的安全答复。
-    assert (
-        result["final_response"]
-        == "我是客服助手，可以帮你查询订单、了解退款/售后政策，或申请售后。"
-    )
+    # 合规重试耗尽后只返回固定拦截提示，状态仍反映未通过。
+    from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY
+
+    assert result["final_response"] == COMPLIANCE_BLOCKED_REPLY
     # 首轮固定话术只走规则检查（0 次）；之后 2 次重写 + 2 次 LLM 检查 = 4 次。
     assert llm.calls == 2 * MAX_COMPLIANCE_RETRIES
 
@@ -158,7 +157,4 @@ def test_compliance_passes_after_rewrite(monkeypatch):
 
     assert result["compliance_retries"] == 1
     assert result["compliance_passed"] is True
-    assert (
-        result["final_response"]
-        == "我是客服助手，可以帮你查询订单、了解退款/售后政策，或申请售后。"
-    )
+    assert result["final_response"] == "修正后的合规回答"

@@ -243,6 +243,10 @@ def test_chat_returns_retrieval_evidence_without_model_fabrication(monkeypatch):
             ]
         },
     }
+    # 引用/转人工提示在检查前组装；API 不再追加未检查的文本。
+    from agents.synthesizer import SynthesizerAgent
+
+    result.update(asyncio.run(SynthesizerAgent(None).process(result)))
     response = asyncio.run(
         api_main._finalize_chat("session", "user", "question", result)
     )
