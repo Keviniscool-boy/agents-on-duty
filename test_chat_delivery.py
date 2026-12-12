@@ -1,6 +1,7 @@
 """Accepted messages survive agent failure; retries reuse a durable turn."""
 
 import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -350,6 +351,62 @@ def test_disconnect_after_accepting_message_keeps_user_and_releases_lock(deliver
     assert len(released) == 1
     assert len(turns.messages) == 1
     assert turns.get_chat_turn("s1", "u1", "m1")["status"] == "failed"
+
+
+@pytest.mark.parametrize("outcome", ["final", "error", "cached", "checkpoint"])
+def test_stream_releases_lock_before_terminal_event(delivery, monkeypatch, outcome):
+    turns, graph, _ = delivery
+    released = []
+    monkeypatch.setattr(api_main, "release_session_turn", lambda *a: released.append(a))
+    async def stream(*args, **kwargs):
+        if outcome == "error":
+            raise RuntimeError("provider unavailable")
+        yield {"synthesize": result()}
+    graph.astream = stream
+    if outcome in {"cached", "checkpoint"}:
+        turns.accept_chat_turn("s1", "u1", "m1", "hello")
+        if outcome == "cached":
+            turns.finish_chat_turn("s1", "u1", "m1", api_main.ChatResponse(
+                response="stored answer", session_id="s1", intent="fallback",
+                current_agent="fallback", compliance_passed=True, compliance_reason="",
+            ).model_dump())
+        else:
+            graph.aget_state.return_value = SimpleNamespace(tasks=[], next=(), values={
+                **result(), "client_message_id": "m1",
+            })
+    async def exercise():
+        response = await api_main.chat_stream(
+            api_main.ChatRequest(message="hello", session_id="s1", message_id="m1"),
+            {"id": "u1", "username": "test"},
+        )
+        try:
+            async for event in response.body_iterator:
+                if json.loads(event[6:])["event"] in {"final", "error"}:
+                    assert len(released) == 1, "browser can send its next message immediately"
+                    break
+        finally:
+            await response.body_iterator.aclose()
+        assert len(released) == 1
+    asyncio.run(exercise())
+
+
+def test_cancelled_scope_disconnect_still_persists_failure_and_releases_lock(delivery, monkeypatch):
+    import anyio
+    turns, _, _ = delivery
+    released = []
+    monkeypatch.setattr(api_main, "release_session_turn", lambda *a: released.append(a))
+    async def exercise():
+        response = await api_main.chat_stream(
+            api_main.ChatRequest(message="hello", session_id="s1", message_id="m1"),
+            {"id": "u1", "username": "test"},
+        )
+        await anext(response.body_iterator)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await response.body_iterator.aclose()
+        assert len(released) == 1
+        assert turns.get_chat_turn("s1", "u1", "m1")["status"] == "failed"
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("streaming", [False, True])

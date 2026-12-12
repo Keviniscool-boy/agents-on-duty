@@ -469,16 +469,13 @@ export default function ChatView({ user, onLogout }) {
               +
             </button>
           </div>
-          <button
-            className={`session-item ${
-              !sessions.some((item) => item.session_id === sessionId) ? "active" : ""
-            }`}
-            onClick={newConversation}
+          {!sessions.some((item) => item.session_id === sessionId) && <button
+            className="session-item active"
             disabled={busy}
           >
             <span className="session-title">{currentTitle}</span>
             <span>当前会话</span>
-          </button>
+          </button>}
           <div className="session-list">
             {sessions.map((session) => (
               <button

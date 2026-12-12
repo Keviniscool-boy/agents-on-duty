@@ -72,20 +72,26 @@ def test_invalid_configuration_is_rejected(monkeypatch, value):
 
 
 @pytest.mark.parametrize("parameter", ["max_tokens", "max_completion_tokens"])
-def test_real_chat_client_sends_only_the_configured_output_limit(parameter):
+def test_real_chat_client_sends_only_the_configured_output_limit(parameter, monkeypatch):
     import json
     import httpx
-    from langchain_openai import ChatOpenAI
+    from api.main import _create_chat_model
+    monkeypatch.setenv("MODEL_NAME", "gpt-6-fixture")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://provider.invalid/v1")
     policy = ContextPolicy(output_tokens=128, output_parameter=parameter)
     received = []
     async def serve(request):
+        assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         received.append(body)
         return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "created": 0, "model": "fixture",
                                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
     async def invoke():
         async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
-            model = ChatOpenAI(model="fixture", api_key="dummy", base_url="http://provider.invalid/v1", http_async_client=client, **policy.output_options)
+            model = _create_chat_model(policy, http_async_client=client).bind_tools([
+                {"type": "function", "function": {"name": "order_query", "description": "query order", "parameters": {"type": "object", "properties": {}}}}
+            ])
             assert (await model.ainvoke([HumanMessage(content="hello")])).content == "ok"
     asyncio.run(invoke())
     assert received[0][parameter] == 128
