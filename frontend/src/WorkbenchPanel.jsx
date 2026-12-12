@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useTicketQueue } from "./useTicketQueue.js";
+import TicketConversation from "./TicketConversation.jsx";
+import { readTicketPage } from "./ticketDelivery.js";
 
 const refundStatus = {
   pending_review: "待人工审核",
@@ -24,14 +27,16 @@ function fmtTime(value) {
 
 export default function WorkbenchPanel({ user }) {
   const [refunds, setRefunds] = useState([]);
-  const [tickets, setTickets] = useState([]);
+  const [ticketFilter, setTicketFilter] = useState("");
+  const [assignment, setAssignment] = useState("all");
+  const ticketQueue = useTicketQueue(`/api/workbench/tickets/page?status=${ticketFilter}&assignment=${assignment}`);
+  const tickets = ticketQueue.tickets;
+  const [conversationRefresh, setConversationRefresh] = useState(0);
   const [detail, setDetail] = useState(null);
   const [selectedTicket, setSelectedTicket] = useState(null);
-  const [ticketMessages, setTicketMessages] = useState([]);
   const [ticketActions, setTicketActions] = useState([]);
   const selectedTicketIdRef = useRef(null);
   const ticketReadVersionRef = useRef(0);
-  const [ticketReply, setTicketReply] = useState("");
   const [queue, setQueue] = useState("refunds");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,26 +47,23 @@ export default function WorkbenchPanel({ user }) {
     const ticketId = selectedTicketIdRef.current;
     if (!ticketId) return;
     const version = ++ticketReadVersionRef.current;
-    const data = await api(`/api/workbench/tickets/${encodeURIComponent(ticketId)}/messages`);
+    const data = await readTicketPage((signal) => api(`/api/workbench/tickets/${encodeURIComponent(ticketId)}/messages/page?after=0&limit=1`, { signal }));
     if (selectedTicketIdRef.current !== ticketId || version !== ticketReadVersionRef.current) return;
     setSelectedTicket(data.ticket);
-    setTicketMessages(data.messages || []);
     setTicketActions(data.actions || []);
   }, []);
 
   const loadList = useCallback(async () => {
-    const [refundData, ticketData] = await Promise.all([
-      api("/api/workbench/refunds"),
-      api("/api/workbench/tickets"),
-    ]);
-    setRefunds(refundData.refunds || []);
-    setTickets(ticketData.tickets || []);
+    const data = await api("/api/workbench/refunds");
+    setRefunds(data.refunds || []);
+    await ticketQueue.refresh();
     await refreshTicketMessages();
-  }, [refreshTicketMessages]);
+    setConversationRefresh((value) => value + 1);
+  }, [ticketQueue.refresh, refreshTicketMessages]);
 
   useEffect(() => {
-    loadList().catch((err) => setError(err.message));
-  }, [loadList]);
+    api("/api/workbench/refunds").then((data) => setRefunds(data.refunds || [])).catch((err) => setError(err.message));
+  }, []);
 
   async function openDetail(refundId) {
     setError("");
@@ -124,35 +126,13 @@ export default function WorkbenchPanel({ user }) {
     if (busy) return;
     selectedTicketIdRef.current = ticket.ticket_id;
     setSelectedTicket(ticket);
-    setTicketMessages([]);
     setTicketActions([]);
-    setTicketReply("");
     setError("");
     setNotice("");
     try {
       await refreshTicketMessages();
     } catch (err) {
       if (selectedTicketIdRef.current === ticket.ticket_id) setError(err.message);
-    }
-  }
-
-  async function replyTicket() {
-    if (busy || !selectedTicket || !ticketReply.trim()) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/api/workbench/tickets/${encodeURIComponent(selectedTicket.ticket_id)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ content: ticketReply.trim() }),
-      });
-      setTicketReply("");
-      setNotice("已回复客户；客户可在「我的工单」中查看。");
-      try { await refreshTicketMessages(); } catch { setError("回复已发送，最新记录读取失败，请刷新。"); }
-    } catch (err) {
-      setError(err.message);
-      await refreshTicketMessages().catch(() => {});
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -290,6 +270,16 @@ export default function WorkbenchPanel({ user }) {
 
       {queue === "tickets" && <>
         <h3>用户提交的人工工单</h3>
+        <div className="after-sales-actions">
+          <label>工单状态 <select disabled={busy} value={ticketFilter} onChange={(event) => { setTicketFilter(event.target.value); setSelectedTicket(null); selectedTicketIdRef.current = null; }}>
+            <option value="">全部状态</option><option value="pending">待处理</option><option value="processing">处理中</option><option value="resolved">已解决</option>
+          </select></label>
+          <label>负责人 <select disabled={busy} value={assignment} onChange={(event) => { setAssignment(event.target.value); setSelectedTicket(null); selectedTicketIdRef.current = null; }}>
+            <option value="all">全部工单</option><option value="unassigned">未认领</option><option value="mine">我负责的</option>
+          </select></label>
+        </div>
+        {ticketQueue.error && <p className="error" role="alert">{ticketQueue.error} <button className="text-button" onClick={ticketQueue.refresh}>重试队列</button></p>}
+        {ticketQueue.loading && <p className="muted">正在加载工单...</p>}
         <div className="after-sales-list">
           {tickets.map((ticket) => (
             <article className={`after-sales-row ${selectedTicket?.ticket_id === ticket.ticket_id ? "active" : ""}`} key={ticket.ticket_id}>
@@ -301,8 +291,10 @@ export default function WorkbenchPanel({ user }) {
               </button>
             </article>
           ))}
-          {tickets.length === 0 && <p className="muted">暂无人工工单</p>}
+          {!ticketQueue.loading && !ticketQueue.error && tickets.length === 0 && <p className="muted">暂无人工工单</p>}
         </div>
+
+        {ticketQueue.cursor && <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.loadMore}>加载更多工单</button>}
 
         {selectedTicket && <>
           <h3>工单详情</h3>
@@ -319,22 +311,8 @@ export default function WorkbenchPanel({ user }) {
           </section>
 
           <h3>工单对话</h3>
-          <section className="panel-card ticket-thread">
-            {ticketMessages.length === 0 && <p className="muted">暂无对话。回复后客户可在「我的工单」中看到。</p>}
-            {ticketMessages.map((message) => (
-              <div key={message.id} className={`ticket-msg ${message.sender_role}`}>
-                <span className="ticket-msg-meta">{message.sender_role === "agent" ? `客服 ${message.sender_name || ""}` : `客户 ${message.sender_name || ""}`} · {fmtTime(message.created_at)}</span>
-                <p>{message.content}</p>
-              </div>
-            ))}
-          </section>
-          {!ownsTicket && <p className="muted">{selectedTicket.status === "resolved" ? "工单已解决，仅供查看。" : selectedTicket.assigned_to_id ? "此工单由其他客服负责，可查看对话；需要调整时请联系负责人或管理员释放。" : "认领工单后即可回复客户并标记解决。"}</p>}
-          {ownsTicket && <form className="after-sales-form" onSubmit={(event) => { event.preventDefault(); replyTicket(); }}>
-            <label>回复客户<textarea rows={2} maxLength={2000} value={ticketReply} onChange={(event) => setTicketReply(event.target.value)} placeholder="回复将显示在客户的「我的工单」里" /></label>
-            <div className="after-sales-actions">
-              <button type="submit" className="primary" disabled={busy || !ticketReply.trim()}>发送回复</button>
-            </div>
-          </form>}
+          <TicketConversation key={selectedTicket.ticket_id} ticketId={selectedTicket.ticket_id} user={user} staff refreshKey={conversationRefresh} onBusyChange={setBusy}
+            onTicketChange={(ticket, actions) => { setSelectedTicket(ticket); ticketQueue.update(ticket); if (actions) setTicketActions(actions); }} />
 
           {selectedTicket.status !== "resolved" && <div className="after-sales-actions">
             {canClaimTicket && <button className="primary" disabled={busy} onClick={() => updateTicketStatus("claim")}>认领并开始处理</button>}
