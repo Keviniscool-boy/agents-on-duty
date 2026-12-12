@@ -21,6 +21,7 @@ import pymysql
 import redis.asyncio as aioredis
 
 from storage.mysql_store import MySQLUnavailableError, mysql_store
+from storage.network_policy import redis_options, redis_url
 
 
 logger = logging.getLogger("memory.short_term")
@@ -95,8 +96,8 @@ class ShortTermMemory:
 
         try:
             client = aioredis.from_url(
-                self.redis_url,
-                decode_responses=True,
+                redis_url(self.redis_url),
+                **redis_options(asynchronous=True),
             )
             await client.ping()
             if self._redis_failures:

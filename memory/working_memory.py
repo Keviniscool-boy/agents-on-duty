@@ -25,6 +25,7 @@ from typing import Any
 
 import pymysql
 from storage.mysql_store import MySQLUnavailableError, mysql_store
+from storage.network_policy import redis_options, redis_url
 
 
 logger = logging.getLogger("memory.working_memory")
@@ -85,7 +86,7 @@ class WorkingMemory:
         try:
             import redis
 
-            client = redis.Redis.from_url(self._redis_url, decode_responses=True)
+            client = redis.Redis.from_url(redis_url(self._redis_url), **redis_options())
             client.ping()
             if self._redis_failures:
                 _record_recovery("redis")

@@ -30,6 +30,7 @@ from typing import Any, Iterator
 import pymysql
 
 from storage.history_order import history_timestamp
+from storage.network_policy import MYSQL_IO_SECONDS
 
 
 class MySQLUnavailableError(RuntimeError):
@@ -67,6 +68,8 @@ class MySQLStore:
             "charset": "utf8mb4",
             "autocommit": True,
             "connect_timeout": 5,
+            "read_timeout": MYSQL_IO_SECONDS,
+            "write_timeout": MYSQL_IO_SECONDS,
         }
 
     def _get_conn(self) -> pymysql.Connection:
