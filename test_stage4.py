@@ -223,19 +223,9 @@ def test_stage4_metrics_score_answer_refuse_handoff():
     assert wrong["citation_full"] is False
 
 
-def test_finalize_chat_exposes_handoff_decision(monkeypatch):
+def test_finalize_chat_exposes_handoff_decision(finalized_responses):
     import api.main as api_main
 
-    class Working:
-        def update(self, *args, **kwargs):
-            pass
-
-    class ShortTerm:
-        async def add_message(self, *args, **kwargs):
-            pass
-
-    monkeypatch.setattr(api_main, "working_memory", Working())
-    monkeypatch.setattr(api_main, "short_term_memory", ShortTerm())
     result = {
         "final_response": "暂时无法确认。",
         "intent": "knowledge_rag",
@@ -248,7 +238,7 @@ def test_finalize_chat_exposes_handoff_decision(monkeypatch):
     from agents.synthesizer import SynthesizerAgent
 
     result.update(asyncio.run(SynthesizerAgent(None).process(result)))
-    response = asyncio.run(api_main._finalize_chat("session", "user", "问题", result))
+    response = asyncio.run(api_main._finalize_chat("session", "user", "问题", result, "fixture-message"))
     assert response.knowledge_decision == "refuse"
     assert response.handoff_required is True
     assert "人工客服" in response.response

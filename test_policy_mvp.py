@@ -218,19 +218,9 @@ def test_policy_reference_comes_from_published_version(tmp_path, monkeypatch):
     )
 
 
-def test_chat_returns_retrieval_evidence_without_model_fabrication(monkeypatch):
+def test_chat_returns_retrieval_evidence_without_model_fabrication(finalized_responses):
     import api.main as api_main
 
-    class Working:
-        def update(self, *args, **kwargs):
-            pass
-
-    class ShortTerm:
-        async def add_message(self, *args, **kwargs):
-            pass
-
-    monkeypatch.setattr(api_main, "working_memory", Working())
-    monkeypatch.setattr(api_main, "short_term_memory", ShortTerm())
     result = {
         "final_response": "answer",
         "intent": "knowledge",
@@ -248,11 +238,11 @@ def test_chat_returns_retrieval_evidence_without_model_fabrication(monkeypatch):
 
     result.update(asyncio.run(SynthesizerAgent(None).process(result)))
     response = asyncio.run(
-        api_main._finalize_chat("session", "user", "question", result)
+        api_main._finalize_chat("session", "user", "question", result, "fixture-message")
     )
     assert "P1 v1 §Clause：evidence" in response.response
     result["compliance_passed"] = False
     rejected = asyncio.run(
-        api_main._finalize_chat("session", "user", "question", result)
+        api_main._finalize_chat("session", "user", "question", result, "fixture-message")
     )
     assert "evidence" not in rejected.response

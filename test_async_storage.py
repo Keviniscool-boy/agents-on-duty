@@ -71,14 +71,13 @@ def test_supervisor_memory_does_not_block_other_coroutines(action):
     asyncio.run(assert_loop_progresses(operation, block))
 
 
-def test_final_response_memory_does_not_block_other_coroutines(monkeypatch):
+def test_final_response_memory_does_not_block_other_coroutines(monkeypatch, finalized_responses):
     import api.main as api
     block = BlockedStore()
     monkeypatch.setattr(api, "working_memory", SimpleNamespace(update=block))
-    monkeypatch.setattr(api, "short_term_memory", SimpleNamespace(add_message=AsyncMock()))
     result = {"final_response": "hello", "intent": "fallback", "current_agent": "fallback",
               "compliance_passed": True, "compliance_reason": ""}
-    asyncio.run(assert_loop_progresses(api._finalize_chat("s", "u", "hi", result), block))
+    asyncio.run(assert_loop_progresses(api._finalize_chat("s", "u", "hi", result, "fixture-message"), block))
 
 
 @pytest.mark.parametrize("stage", ["memory", "confirmation"])
@@ -96,7 +95,7 @@ def test_cancelled_chat_keeps_session_lock_until_write_finishes(monkeypatch, can
     async def execute(request, user):
         result = {"final_response": "hello", "intent": "fallback", "current_agent": "fallback",
                   "compliance_passed": True, "compliance_reason": ""}
-        return await api._finalize_chat("s", "u", "hi", result, "m" if stage == "confirmation" else None)
+        return await api._finalize_chat("s", "u", "hi", result, "m")
     monkeypatch.setattr(api, "_chat_locked", execute)
     async def exercise():
         scope_holder = []

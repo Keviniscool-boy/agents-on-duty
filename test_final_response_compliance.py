@@ -88,24 +88,16 @@ def test_unsafe_citation_is_checked_and_successful_rewrite_survives(monkeypatch)
     assert "13800138000" not in result["final_response"]
 
 
-def test_api_never_appends_unreviewed_evidence(monkeypatch):
+def test_api_never_appends_unreviewed_evidence(finalized_responses):
     import api.main as api_main
 
-    saved = []
-
-    class History:
-        async def add_message(self, session_id, role, content, **kwargs):
-            saved.append((role, content))
-
-    monkeypatch.setattr(api_main, "working_memory", WorkingMemory())
-    monkeypatch.setattr(api_main, "short_term_memory", History())
     result = initial_state(intent="knowledge_rag", current_agent="knowledge_rag",
         final_response="请通过官方渠道办理退货。", compliance_passed=True,
         sub_results={"knowledge_rag_context": [{"source": "旧证据", "content": "13800138000"}],
                      "handoff_required": True})
-    response = asyncio.run(api_main._finalize_chat("session", "user", "问题", result))
+    response = asyncio.run(api_main._finalize_chat("session", "user", "问题", result, "fixture-message"))
     assert response.response == result["final_response"]
-    assert saved[-1] == ("assistant", response.response)
+    assert finalized_responses[-1]["response"] == response.response
 
 
 def test_human_review_note_cannot_bypass_final_rules():

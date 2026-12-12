@@ -18,6 +18,14 @@ class Turns:
     def __init__(self):
         self.turns = {}
         self.messages = []
+        self.session_messages = {}
+
+    def _append(self, session, message):
+        self.messages.append(message)
+        self.session_messages.setdefault(session, []).append(message)
+
+    def get_messages(self, session, last_n=20):
+        return deepcopy(self.session_messages.get(session, [])[-last_n:])
 
     def get_chat_turn(self, session, user, message_id):
         return deepcopy(self.turns.get((session, user, message_id)))
@@ -26,7 +34,7 @@ class Turns:
         key = (session, user, message_id)
         if key not in self.turns:
             self.turns[key] = {"content": content, "status": "pending", "response": None}
-            self.messages.append({"role": "user", "content": content,
+            self._append(session, {"role": "user", "content": content,
                                   "message_id": message_id, "status": "pending"})
         self.turns[key]["status"] = "pending"
         return self.get_chat_turn(*key)
@@ -34,14 +42,14 @@ class Turns:
     def finish_chat_turn(self, session, user, message_id, response):
         turn = self.turns[(session, user, message_id)]
         if turn["status"] != "completed":
-            self.messages.append({"role": "assistant", "content": response["response"]})
+            self._append(session, {"role": "assistant", "content": response["response"]})
         turn.update(status="completed", response=deepcopy(response))
 
     def fail_chat_turn(self, session, user, message_id):
         turn = self.turns.get((session, user, message_id))
         if turn and turn["status"] != "completed":
             turn["status"] = "failed"
-        for message in self.messages:
+        for message in self.session_messages.get(session, []):
             if message.get("message_id") == message_id and turn:
                 message["status"] = turn["status"]
 
@@ -265,6 +273,106 @@ def test_unavailable_durable_store_prevents_agent_execution(delivery, monkeypatc
     assert turns.messages == []
     graph.ainvoke.assert_not_called()
     graph.astream.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+@pytest.mark.parametrize("extra", [{}, {"message_id": None}])
+def test_omitting_message_id_does_not_bypass_durable_acceptance(delivery, monkeypatch, endpoint, extra):
+    turns, graph, client = delivery
+    from storage.mysql_store import MySQLUnavailableError
+    def unavailable(*args):
+        raise MySQLUnavailableError("fixture database unavailable")
+    monkeypatch.setattr(turns, "accept_chat_turn", unavailable)
+    graph.ainvoke = AsyncMock(return_value=result())
+    stream_calls = []
+    async def stream(*args, **kwargs):
+        stream_calls.append(args)
+        yield {"synthesize": result()}
+    graph.astream = stream
+    response = client.post(endpoint, json={"message": "hello", "session_id": "s1", **extra})
+    assert response.status_code == 503
+    assert response.headers.get("X-Message-Id")
+    assert not turns.messages
+    graph.ainvoke.assert_not_called()
+    assert not stream_calls
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_generated_retry_ids_are_available_on_cross_origin_preparation_error(delivery, monkeypatch, endpoint):
+    turns, graph, client = delivery
+    from storage.mysql_store import MySQLUnavailableError
+    def unavailable(*args):
+        raise MySQLUnavailableError("fixture read unavailable")
+    monkeypatch.setattr(turns, "get_chat_turn", unavailable)
+    response = client.post(endpoint, json={"message": "hello"}, headers={"Origin": "http://localhost:8080"})
+    assert response.status_code == 503
+    assert response.headers["X-Message-Id"] and response.headers["X-Session-Id"]
+    exposed = response.headers["access-control-expose-headers"].lower()
+    assert "x-message-id" in exposed and "x-session-id" in exposed
+    assert not turns.messages
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_generated_message_id_is_returned_and_replays_the_saved_turn(delivery, endpoint):
+    turns, graph, client = delivery
+    graph.ainvoke = AsyncMock(return_value=result())
+    calls = []
+    async def stream(*args, **kwargs):
+        calls.append(args)
+        yield {"synthesize": result()}
+    graph.astream = stream
+    response = client.post(endpoint, json={"message": "hello", "session_id": "s1"})
+    assert response.status_code == 200
+    if endpoint.endswith("stream"):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        message_id = events[0]["message_id"]
+        assert events[-1]["message_id"] == message_id
+    else:
+        message_id = response.json()["message_id"]
+    assert message_id and len(turns.messages) == 2
+    replay = client.post(endpoint, json={"message": "hello", "session_id": "s1", "message_id": message_id})
+    assert replay.status_code == 200 and message_id in replay.text
+    assert len(turns.messages) == 2
+    assert len(calls) == (1 if endpoint.endswith("stream") else 0)
+    assert graph.ainvoke.await_count == (0 if endpoint.endswith("stream") else 1)
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
+def test_generated_id_survives_agent_failure_and_can_retry(delivery, endpoint):
+    turns, graph, client = delivery
+    graph.ainvoke = AsyncMock(side_effect=RuntimeError("fixture agent unavailable"))
+    async def stream(*args, **kwargs):
+        raise RuntimeError("fixture agent unavailable")
+        yield  # pragma: no cover - keeps the async generator protocol
+    graph.astream = stream
+    response = client.post(endpoint, json={"message": "hello", "session_id": "s1"})
+    if endpoint.endswith("stream"):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        message_id = events[0]["message_id"]
+        assert events[-1]["event"] == "error"
+    else:
+        assert response.status_code == 500
+        message_id = response.headers["X-Message-Id"]
+    assert len(turns.messages) == 1
+    assert turns.messages[0]["message_id"] == message_id
+    graph.ainvoke = AsyncMock(return_value=result())
+    async def success(*args, **kwargs):
+        yield {"synthesize": result()}
+    graph.astream = success
+    assert client.post(endpoint, json={"message": "hello", "session_id": "s1", "message_id": message_id}).status_code == 200
+    assert len(turns.messages) == 2
+
+
+def test_replay_supplies_message_id_for_responses_saved_before_id_was_returned(delivery):
+    turns, graph, client = delivery
+    turns.accept_chat_turn("s1", "u1", "original-id", "hello")
+    turns.finish_chat_turn("s1", "u1", "original-id", api_main.ChatResponse(
+        response="old answer", session_id="s1", intent="fallback", current_agent="fallback",
+        compliance_passed=True, compliance_reason="",
+    ).model_dump(exclude={"message_id"}))
+    response = client.post("/api/chat", json={"message": "hello", "session_id": "s1", "message_id": "original-id"})
+    assert response.status_code == 200 and response.json()["message_id"] == "original-id"
+    assert len(turns.messages) == 2
 
 
 @pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])

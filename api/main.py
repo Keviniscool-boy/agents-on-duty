@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from memory.conversation_history import InvalidHistoryCursor, read_history_page
 from memory.model_context import (
@@ -212,6 +212,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Trace-Id", "X-Message-Id", "X-Session-Id"],
 )
 
 _CORS_ORIGINS_SET = {origin.rstrip("/") for origin in _CORS_ORIGINS}
@@ -266,7 +267,12 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
     user_id: str = "anonymous"
     session_id: str | None = None
-    message_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    message_id: str | None = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("message_id")
+    @classmethod
+    def assign_missing_message_id(cls, value: str | None) -> str:
+        return value if value is not None else uuid.uuid4().hex
 
 
 class DecisionRequest(BaseModel):
@@ -295,6 +301,7 @@ class RoleGrantRequest(BaseModel):
 class ChatResponse(BaseModel):
     response: str
     session_id: str
+    message_id: str = ""
     intent: str
     current_agent: str
     compliance_passed: bool
@@ -1242,18 +1249,16 @@ async def _prepare_chat(
     if not await call_storage(user_owns_session, session_id, current_user["id"]):
         raise HTTPException(status_code=403, detail="会话不属于当前用户")
     config = {"configurable": {"thread_id": session_id}}
-    saved = None
-    if request.message_id:
-        try:
-            saved = await asyncio.to_thread(
-                mysql_store.get_chat_turn, session_id, current_user["id"], request.message_id
-            )
-        except MySQLUnavailableError as exc:
-            raise HTTPException(status_code=503, detail="消息存储暂不可用，请稍后重试") from exc
-        if saved and saved["content"] != request.message:
-            raise HTTPException(status_code=409, detail="消息编号已用于其他内容，请创建新消息")
-        if saved and saved["status"] == "completed":
-            return session_id, {"_cached_response": saved["response"]}, config
+    try:
+        saved = await call_storage(
+            mysql_store.get_chat_turn, session_id, current_user["id"], request.message_id
+        )
+    except MySQLUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="消息存储暂不可用，请稍后重试") from exc
+    if saved and saved["content"] != request.message:
+        raise HTTPException(status_code=409, detail="消息编号已用于其他内容，请创建新消息")
+    if saved and saved["status"] == "completed":
+        return session_id, {"_cached_response": {**saved["response"], "message_id": request.message_id}}, config
     state = await graph.aget_state(config) if saved else None
     values = getattr(state, "values", {})
     same_turn = bool(saved and values.get("client_message_id") == request.message_id)
@@ -1278,23 +1283,22 @@ async def _prepare_chat(
             status_code=409,
             detail="会话正在等待人工审核，请在订单售后页面补充信息或撤回申请",
         )
-    if request.message_id:
-        try:
-            accepted = await asyncio.to_thread(
-                mysql_store.accept_chat_turn, session_id, current_user["id"],
-                request.message_id, request.message,
-            )
-            if accepted.get("conflict"):
-                raise HTTPException(status_code=409, detail="消息编号已用于其他内容")
-            await short_term_memory.refresh_history_cache(session_id)
-        except MySQLUnavailableError as exc:
-            raise HTTPException(status_code=503, detail="消息尚未确认保存，请使用原消息重试") from exc
-        # 从失败节点继续，避免重新执行已经保存完成的业务工具节点。
-        if same_turn:
-            if recover_confirmation:
-                return session_id, {"_completed_graph": {**values, "__interrupt__": interrupted}}, config
-            if state.next:
-                return session_id, None, config
+    try:
+        accepted = await call_storage(
+            mysql_store.accept_chat_turn, session_id, current_user["id"],
+            request.message_id, request.message,
+        )
+        if accepted.get("conflict"):
+            raise HTTPException(status_code=409, detail="消息编号已用于其他内容")
+        await short_term_memory.refresh_history_cache(session_id)
+    except MySQLUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="消息尚未确认保存，请使用原消息重试") from exc
+    # 从失败节点继续，避免重新执行已经保存完成的业务工具节点。
+    if same_turn:
+        if recover_confirmation:
+            return session_id, {"_completed_graph": {**values, "__interrupt__": interrupted}}, config
+        if state.next:
+            return session_id, None, config
     history = await _session_history(
         session_id, current_user["id"], last_n=getattr(short_term_memory, "max_turns", 20)
     )
@@ -1331,7 +1335,7 @@ async def _prepare_chat(
         "user_id": current_user["id"],
         "username": current_user.get("username", ""),
         "session_id": session_id,
-        "client_message_id": request.message_id or "",
+        "client_message_id": request.message_id,
         "reference_memory": references,
         "turn_started_at": time.time(),
         "intent": "",
@@ -1354,9 +1358,11 @@ async def _finalize_chat(
     user_id: str,
     user_message: str,
     result: dict[str, Any],
-    message_id: str | None = None,
+    message_id: str,
 ) -> ChatResponse:
     """把图执行结果写入记忆并组装响应，chat 与 chat/stream 共用。"""
+    if not message_id:
+        raise ValueError("A durable chat turn requires a message ID")
     interrupted = bool(result.get("__interrupt__"))
     sub_results = result.get("sub_results", {}) or {}
     knowledge_decision = sub_results.get("knowledge_decision", "")
@@ -1414,6 +1420,7 @@ async def _finalize_chat(
     chat_response = ChatResponse(
         response=response,
         session_id=session_id,
+        message_id=message_id,
         intent=result["intent"],
         current_agent=result["current_agent"],
         compliance_passed=result["compliance_passed"],
@@ -1425,23 +1432,16 @@ async def _finalize_chat(
         order_cards=order_cards,
         trace_id=get_request_id(),
     )
-    if message_id:
-        await call_storage(
-            mysql_store.finish_chat_turn, session_id, user_id, message_id, chat_response.model_dump()
-        )
-        await short_term_memory.refresh_history_cache(session_id)
-    else:
-        # Compatibility for clients predating stable message IDs.
-        await short_term_memory.add_message(session_id, "user", user_message, user_id=user_id)
-        await short_term_memory.add_message(session_id, "assistant", response, user_id=user_id)
+    await call_storage(
+        mysql_store.finish_chat_turn, session_id, user_id, message_id, chat_response.model_dump()
+    )
+    await short_term_memory.refresh_history_cache(session_id)
     return chat_response
 
 
 async def _mark_chat_failed(request: ChatRequest, user_id: str):
-    if not request.message_id:
-        return
     try:
-        await asyncio.to_thread(mysql_store.fail_chat_turn, request.session_id, user_id, request.message_id)
+        await call_storage(mysql_store.fail_chat_turn, request.session_id, user_id, request.message_id)
         await short_term_memory.refresh_history_cache(request.session_id)
     except Exception as exc:
         logger.warning("Chat turn status update unavailable (%s)", type(exc).__name__)
@@ -1463,6 +1463,9 @@ async def chat(
             get_request_id() or uuid.uuid4().hex, current_user["id"], request.session_id
         ):
             return await _chat_locked(request, current_user)
+    except HTTPException as error:
+        error.headers = {**(error.headers or {}), "X-Message-Id": request.message_id, "X-Session-Id": request.session_id}
+        raise
     finally:
         with anyio.CancelScope(shield=True):
             # Token-scoped release also covers cancellation during acquisition.
@@ -1532,7 +1535,7 @@ async def chat_stream(
         if not claimed:
             raise HTTPException(status_code=409, detail="会话正在处理其他请求，请稍后重试")
         session_id, initial_state, config = await _prepare_chat(request, current_user)
-    except BaseException:
+    except BaseException as error:
         # 用 BaseException：客户端断开（CancelledError）也必须释放轮锁。
         with anyio.CancelScope(shield=True):
             try:
@@ -1540,10 +1543,12 @@ async def chat_stream(
                     await _mark_chat_failed(request, current_user["id"])
             finally:
                 await call_storage(release_session_turn, request.session_id, token)
+        if isinstance(error, HTTPException):
+            error.headers = {**(error.headers or {}), "X-Message-Id": request.message_id, "X-Session-Id": request.session_id}
         raise
 
     async def event_stream():
-        yield ({"event": "session", "session_id": session_id})
+        yield ({"event": "session", "session_id": session_id, "message_id": request.message_id})
         if initial_state and "_cached_response" in initial_state:
             yield ({"event": "final", **initial_state["_cached_response"]})
             return

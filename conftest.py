@@ -29,3 +29,20 @@ def isolate_deployment_env(monkeypatch):
     for name in DEPLOYMENT_ENV_VARS:
         monkeypatch.setenv(name, "")
     yield
+
+
+@pytest.fixture
+def finalized_responses(monkeypatch):
+    """Capture confirmed responses for renderer tests; SQL transactions have real-DB tests."""
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import api.main as api
+
+    saved = []
+    def finish(session_id, user_id, message_id, response):
+        saved.append(deepcopy(response))
+    monkeypatch.setattr(api, "mysql_store", SimpleNamespace(finish_chat_turn=finish))
+    monkeypatch.setattr(api, "short_term_memory", SimpleNamespace(refresh_history_cache=AsyncMock()))
+    monkeypatch.setattr(api, "working_memory", SimpleNamespace(update=lambda *a, **k: None))
+    return saved
