@@ -85,6 +85,7 @@ from storage.after_sales import (
     list_refund_actions,
     list_refund_reviews,
     list_refunds,
+    read_refund_updates,
     list_customer_updates,
     list_handoff_messages,
     provide_refund_information,
@@ -708,6 +709,19 @@ def knowledge_status(current_user: dict = Depends(get_current_user)):
 @app.get("/api/refunds")
 def refunds(current_user: dict = Depends(get_current_user)):
     return {"refunds": list_refunds(current_user["id"])}
+
+
+@app.get("/api/refunds/updates")
+def refund_updates(
+    refund_id: list[str] = Query(min_length=1, max_length=100),
+    current_user: dict = Depends(get_current_user),
+):
+    try:
+        return {"refunds": read_refund_updates(current_user["id"], refund_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="退款进度暂时无法读取，请稍后重试") from exc
 
 
 @app.post("/api/refunds")
