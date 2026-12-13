@@ -23,6 +23,7 @@ data/
 
 # Evaluation output
 evaluation/results/
+evaluation/browser/node_modules/
 
 # Editor
 .vscode/

@@ -11,5 +11,6 @@ test_*.py
 uv.lock
 frontend/
 experiments/
+evaluation/
 data/
 vector_store/
