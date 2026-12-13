@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { useCustomerTickets } from "./useCustomerTickets.js";
+import { useRefundProgress } from "./useRefundProgress.js";
 import TicketConversation from "./TicketConversation.jsx";
 
 const orderStatus = { delivered: "已签收", cancelled: "已取消", paid: "已支付", shipped: "已发货" };
@@ -9,7 +10,8 @@ const ticketStatus = { pending: "待处理", processing: "处理中", resolved: 
 
 export default function AfterSales({ user }) {
   const [orders, setOrders] = useState([]);
-  const [refunds, setRefunds] = useState([]);
+  const refundProgress = useRefundProgress();
+  const refunds = refundProgress.refunds;
   const ticketQueue = useCustomerTickets();
   const tickets = ticketQueue.tickets;
   const [selected, setSelected] = useState("");
@@ -24,37 +26,32 @@ export default function AfterSales({ user }) {
   const [openTicketId, setOpenTicketId] = useState("");
   const requestKey = useRef("");
 
-  const refresh = useCallback(async () => {
-    const [orderData, refundData] = await Promise.all([
-      api("/api/orders"),
-      api("/api/refunds"),
-    ]);
-    setOrders(orderData.orders || []);
-    setRefunds(refundData.refunds || []);
+  useEffect(() => {
+    let active = true;
+    api("/api/orders").then((data) => { if (active) setOrders(data.orders || []); })
+      .catch((err) => { if (active) setError(err.message); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, []);
 
-  useEffect(() => {
-    refresh().catch((err) => setError(err.message)).finally(() => setLoading(false));
-  }, [refresh]);
+  const refundBusy = busy || refundProgress.writing || refundProgress.stale || refundProgress.loading;
 
   async function submit(event) {
     event.preventDefault();
-    if (busy) return;
+    if (refundBusy) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const result = await api("/api/refunds", {
+      const result = await refundProgress.mutate(() => api("/api/refunds", {
         method: "POST",
         headers: { "Idempotency-Key": requestKey.current },
         body: JSON.stringify({ order_id: selected, reason: reason.trim(), application_type: applicationType || null }),
-      });
+      }));
       setNotice(result.reused ? "已返回现有退款申请。" : "申请已提交，等待人工审核。" );
       requestKey.current = "";
       setSelected("");
       setReason("");
       setApplicationType("");
-      await refresh();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -63,14 +60,13 @@ export default function AfterSales({ user }) {
   }
 
   async function cancel(id) {
-    if (busy) return;
+    if (refundBusy) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const result = await api(`/api/refunds/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      const result = await refundProgress.mutate(() => api(`/api/refunds/${encodeURIComponent(id)}/cancel`, { method: "POST" }));
       setNotice(result.resume_pending ? "退款申请已撤回，会话恢复等待重试。" : "退款申请已撤回。");
-      await refresh();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -80,17 +76,16 @@ export default function AfterSales({ user }) {
 
   async function submitInformation(event) {
     event.preventDefault();
-    if (busy) return;
+    if (refundBusy || !informationAllowed) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await api(`/api/refunds/${encodeURIComponent(informationId)}/information`, {
+      await refundProgress.mutate(() => api(`/api/refunds/${encodeURIComponent(informationId)}/information`, {
         method: "POST", body: JSON.stringify({ content: information }),
-      });
+      }));
       setInformation("");
       setInformationId("");
-      await refresh();
       setNotice("补充信息已提交，等待客服继续审核。");
     } catch (err) {
       setError(err.message);
@@ -98,6 +93,8 @@ export default function AfterSales({ user }) {
       setBusy(false);
     }
   }
+
+  const informationAllowed = refunds.some((refund) => refund.id === informationId && refund.status === "pending_review" && refund.ticket_status === "processing");
 
   function toggleTicketThread(ticketId) {
     if (!busy) setOpenTicketId((current) => current === ticketId ? "" : ticketId);
@@ -114,7 +111,7 @@ export default function AfterSales({ user }) {
           {orders.map((order) => <article className="after-sales-row" key={order.order_id}>
             <div><strong>{order.product}</strong><p>{order.order_id}</p><span>{orderStatus[order.status] || order.status} · ¥{(order.amount_cents / 100).toFixed(2)}</span></div>
             {order.status === "delivered"
-              ? <button className="text-button" disabled={busy} onClick={() => { requestKey.current = crypto.randomUUID(); setSelected(order.order_id); setReason(""); setApplicationType(""); setError(""); setNotice(""); }}>申请退款</button>
+              ? <button className="text-button" disabled={refundBusy} onClick={() => { requestKey.current = crypto.randomUUID(); setSelected(order.order_id); setReason(""); setApplicationType(""); setError(""); setNotice(""); }}>申请退款</button>
               : <span className="muted">{order.status === "cancelled" ? "已取消订单不支持退款申请" : "仅已签收订单可申请退款"}</span>}
           </article>)}
           {orders.length === 0 && <p className="muted">暂无订单</p>}
@@ -125,16 +122,21 @@ export default function AfterSales({ user }) {
           <label>售后类型<select required value={applicationType} onChange={(event) => { setApplicationType(event.target.value); requestKey.current = crypto.randomUUID(); }}><option value="">请选择</option><option value="no_reason">无理由退货</option><option value="quality_issue">商品质量问题</option></select></label>
           <p className="muted">普通商品无理由退货须在签收后 7 天内申请；质量问题由客服审核。</p>
           <label>退款原因<textarea required maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} rows={3} /></label>
-          <div className="after-sales-actions"><button className="primary" disabled={busy || !reason.trim()}>提交申请</button><button type="button" className="text-button" onClick={() => setSelected("")} disabled={busy}>取消</button></div>
+          <div className="after-sales-actions"><button className="primary" disabled={refundBusy || !reason.trim()}>提交申请</button><button type="button" className="text-button" onClick={() => setSelected("")} disabled={busy}>取消</button></div>
         </form>}
         <h3>退款申请</h3>
+        <p className="muted">页面可见时自动更新已加载申请的审核进度。新申请可刷新列表查看。</p>
+        <button type="button" className="text-button" disabled={busy || refundProgress.updating || refundProgress.writing} onClick={refundProgress.refresh}>刷新退款列表</button>
+        {refundProgress.loading && <p className="muted">正在加载退款申请...</p>}
+        {refundProgress.error && <p className="error" role="alert">{refundProgress.stale ? "操作已成功，当前列表尚未更新，请刷新退款列表后继续。" : "退款进度更新失败，已有记录保留；后台更新失败时稍后自动重试，也可刷新列表。"} {refundProgress.error}</p>}
         <div className="after-sales-list">
           {refunds.map((refund) => <article className="after-sales-row" key={refund.id} data-status={refund.ticket_status === "processing" ? "need_info" : refund.status}>
             <div><strong>{refund.ticket_status === "processing" ? "待补充信息" : refundStatus[refund.status] || refund.status}</strong><p>{refund.id}</p><span>订单 {refund.order_id}</span><p>{refund.reason}</p>{refund.ticket_status === "processing" && <p>客服要求：{refund.requested_info}</p>}</div>
-            {refund.status === "pending_review" && <div className="after-sales-actions">{refund.ticket_status === "processing" && <button type="button" className="text-button" disabled={busy} onClick={() => { setInformationId(refund.id); setInformation(""); }}>补充信息</button>}<button className="text-button" disabled={busy} onClick={() => cancel(refund.id)}>撤回申请</button></div>}
-            {refund.status === "cancelled" && refund.resume_status && refund.resume_status !== "done" && <button type="button" className="text-button" disabled={busy} onClick={() => cancel(refund.id)}>重试会话恢复</button>}
+            {refund.status === "pending_review" && <div className="after-sales-actions">{refund.ticket_status === "processing" && <button type="button" className="text-button" disabled={refundBusy} onClick={() => { if (informationId !== refund.id) { setInformationId(refund.id); setInformation(""); } }}>补充信息</button>}<button className="text-button" disabled={refundBusy} onClick={() => cancel(refund.id)}>撤回申请</button></div>}
+            {refund.session_id && refund.resume_status && <p className="muted">{refund.resume_status === "done" ? "会话回复已恢复" : "申请状态已保存，会话回复待恢复"}</p>}
+            {refund.status === "cancelled" && refund.resume_status && refund.resume_status !== "done" && <button type="button" className="text-button" disabled={refundBusy} onClick={() => cancel(refund.id)}>重试会话恢复</button>}
           </article>)}
-          {refunds.length === 0 && <p className="muted">暂无退款申请</p>}
+          {!refundProgress.loading && !refundProgress.error && refunds.length === 0 && <p className="muted">暂无退款申请</p>}
         </div>
         <h3>我的工单</h3>
         <p className="muted">页面可见时自动更新已加载工单的进度和最新客服回复。新提交的工单可刷新列表查看。</p>
@@ -165,8 +167,9 @@ export default function AfterSales({ user }) {
         </div>
         {ticketQueue.cursor && <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.loadMore}>加载更多工单</button>}
         {informationId && <form className="after-sales-form" onSubmit={submitInformation}>
+          {!informationAllowed && <p className="muted">该申请当前不需要补充信息，草稿已保留，可关闭此表单。</p>}
           <label>补充信息<textarea required maxLength={1000} rows={3} value={information} onChange={(event) => setInformation(event.target.value)} /></label>
-          <div className="after-sales-actions"><button className="primary" disabled={busy || !information.trim()}>提交信息</button><button type="button" className="text-button" disabled={busy} onClick={() => setInformationId("")}>取消</button></div>
+          <div className="after-sales-actions"><button className="primary" disabled={refundBusy || !informationAllowed || !information.trim()}>提交信息</button><button type="button" className="text-button" disabled={busy} onClick={() => setInformationId("")}>取消</button></div>
         </form>}
       </>}
     </section>

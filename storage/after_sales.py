@@ -61,6 +61,8 @@ def _connect():
             refund_id TEXT NOT NULL REFERENCES refund_requests(id),
             user_id TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_workbench_actions_refund
+            ON workbench_actions(refund_id, id);
         CREATE TABLE IF NOT EXISTS handoff_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             refund_id TEXT NOT NULL REFERENCES refund_requests(id),
@@ -374,13 +376,29 @@ def apply_refund(
         db.close()
 
 
-def list_refunds(user_id: str) -> list[dict]:
+def _read_refunds(user_id: str, refund_ids: list[str] | None = None) -> list[dict]:
+    scope = ""
+    params = [user_id]
+    if refund_ids is not None:
+        scope = f" AND r.id IN ({','.join('?' for _ in refund_ids)})"
+        params.extend(refund_ids)
     with closing(_connect()) as db:
         rows = db.execute(
-            "SELECT r.id, r.order_id, r.reason, r.status, r.session_id, r.created_at, t.id AS ticket_id, t.status AS ticket_status, (SELECT note FROM workbench_actions a WHERE a.refund_id = r.id AND a.action = 'need_info' ORDER BY a.id DESC LIMIT 1) AS requested_info, (SELECT status FROM handoff_outbox h WHERE h.refund_id = r.id ORDER BY h.id DESC LIMIT 1) AS resume_status FROM refund_requests r LEFT JOIN refund_tickets t ON t.refund_id = r.id WHERE r.user_id = ? ORDER BY r.created_at DESC",
-            (user_id,),
+            "SELECT r.id, r.order_id, r.reason, r.status, r.session_id, r.created_at, t.id AS ticket_id, t.status AS ticket_status, (SELECT note FROM workbench_actions a WHERE a.refund_id = r.id AND a.action = 'need_info' ORDER BY a.id DESC LIMIT 1) AS requested_info, (SELECT status FROM handoff_outbox h WHERE h.refund_id = r.id ORDER BY h.id DESC LIMIT 1) AS resume_status FROM refund_requests r LEFT JOIN refund_tickets t ON t.refund_id = r.id WHERE r.user_id = ?" + scope + " ORDER BY r.created_at DESC",
+            params,
         ).fetchall()
     return [{**dict(row), "mock": True} for row in rows]
+
+
+def list_refunds(user_id: str) -> list[dict]:
+    return _read_refunds(user_id)
+
+
+def read_refund_updates(user_id: str, refund_ids: list[str]) -> list[dict]:
+    """Read only the customer's requested records; unknown/foreign IDs are omitted."""
+    if not 1 <= len(refund_ids) <= 100 or any(not rid or len(rid) > 128 for rid in refund_ids):
+        raise ValueError("请提供 1-100 个有效退款编号，每个不超过 128 字")
+    return _read_refunds(user_id, refund_ids)
 
 
 def cancel_refund(user_id: str, refund_id: str) -> dict:
