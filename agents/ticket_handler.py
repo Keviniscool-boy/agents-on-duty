@@ -134,7 +134,7 @@ class TicketHandlerAgent:
         )
         final_response = (
             f"{prefix}工单编号 {ticket_id}，当前状态：{status_label}。"
-            "客服会尽快跟进；您可以在「订单售后」页面的「我的工单」中查看进度。"
+            "您可以留在当前会话继续留言，客服接入后会在这里回复；也可在「我的工单」查看进度。"
         )
         return {
             "messages": [AIMessage(content=final_response)],

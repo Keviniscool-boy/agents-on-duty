@@ -99,6 +99,7 @@ def _connect() -> sqlite3.Connection:
         ("identity", "json_extract(result_json, '$.ticket_id')"),
         ("created", f"{_CREATED} DESC, idempotency_key DESC"),
         ("user", f"{_USER}, {_CREATED} DESC, idempotency_key DESC"),
+        ("session", f"{_USER}, json_extract(result_json, '$.session_id'), json_extract(result_json, '$.category'), {_CREATED} DESC, idempotency_key DESC"),
         ("status", f"{_STATUS}, {_CREATED} DESC, idempotency_key DESC"),
         ("owner", f"{_OWNER}, {_CREATED} DESC, idempotency_key DESC"),
     ):
@@ -450,6 +451,23 @@ def read_ticket_updates(*, user_id: str, ticket_ids: list[str]) -> dict:
             (user_id, *ticket_ids),
         ).fetchall()
         return {"tickets": _attach_latest_replies(connection, [_normalize_ticket(json.loads(row[0])) for row in rows])}
+    finally:
+        connection.close()
+
+
+def get_session_handoff(user_id: str, session_id: str) -> dict | None:
+    """The latest human-service ticket for this exact owner and conversation."""
+    connection = _connect()
+    try:
+        row = connection.execute(
+            "SELECT result_json FROM ticket_idempotency WHERE "
+            "json_extract(result_json, '$.user_id') = ? AND "
+            "json_extract(result_json, '$.session_id') = ? AND "
+            "json_extract(result_json, '$.category') = 'handoff' "
+            "ORDER BY " + _CREATED + " DESC, idempotency_key DESC LIMIT 1",
+            (user_id, session_id),
+        ).fetchone()
+        return _normalize_ticket(json.loads(row[0])) if row else None
     finally:
         connection.close()
 

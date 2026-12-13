@@ -1,6 +1,9 @@
 """演示用售后服务；不执行任何真实支付。"""
 
 import hashlib
+import base64
+import binascii
+import json
 import math
 import os
 import sqlite3
@@ -133,6 +136,11 @@ def _connect():
             if "duplicate column name" not in str(exc).lower():
                 db.close()
                 raise
+    db.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_refund_page ON refund_requests(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_refund_status_page ON refund_requests(status, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_refund_audit ON after_sales_audit(refund_id, id);
+    """)
     return db
 
 
@@ -491,6 +499,62 @@ def list_refund_reviews() -> list[dict]:
     return read_refund_queue()["refunds"]
 
 
+def read_refund_page(*, limit: int = 30, status: str = "", query: str = "", before: str | None = None) -> dict:
+    """Bounded keyset page; filters and revision share the same read snapshot."""
+    allowed = {"", "pending_review", "waiting_customer", "reviewable", "cancelled", "approved", "rejected", "completed"}
+    query = query.strip()
+    if not 1 <= limit <= 100 or status not in allowed or len(query) > 128:
+        raise ValueError("退款分页参数无效")
+    where, params = [], []
+    if status in {"waiting_customer", "reviewable"}:
+        where.extend(["r.status = 'pending_review'", "t.status = ?"])
+        params.append("processing" if status == "waiting_customer" else "pending")
+    elif status:
+        where.append("r.status = ?")
+        params.append(status)
+    if query:
+        # Exact business identifiers avoid wildcard scans and accidental broad matches.
+        where.append("(r.id = ? OR r.order_id = ? OR r.user_id = ?)")
+        params.extend([query] * 3)
+    if before:
+        try:
+            if len(before) > 4096:
+                raise ValueError
+            token = json.loads(base64.b64decode(before + "=" * (-len(before) % 4), altchars=b"-_", validate=True))
+            created, key = token["k"]
+            if token["v"] != 1 or token["scope"] != [status, query] or not all(isinstance(v, str) for v in [created, key]):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error) as exc:
+            raise ValueError("退款游标无效，请刷新列表") from exc
+        where.append("(r.created_at, r.id) < (?, ?)")
+        params.extend([created, key])
+    with closing(_connect()) as db:
+        db.execute("BEGIN")
+        rows = db.execute(
+            "SELECT r.*, t.id AS ticket_id, t.status AS ticket_status, o.status AS order_status, o.amount_cents, o.product "
+            "FROM refund_requests r LEFT JOIN refund_tickets t ON t.refund_id = r.id "
+            "LEFT JOIN orders o ON o.id = r.order_id "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "ORDER BY r.created_at DESC, r.id DESC LIMIT ?", (*params, limit + 1),
+        ).fetchall()
+        revision = _refund_queue_revision(db)
+    selected = [dict(row) for row in rows[:limit]]
+    cursor = None
+    if len(rows) > limit:
+        cursor = base64.urlsafe_b64encode(json.dumps({"v": 1, "scope": [status, query], "k": [selected[-1]["created_at"], selected[-1]["id"]]}).encode()).decode().rstrip("=")
+    return {"refunds": _enrich_usernames([{**row, "mock": True} for row in selected], "user_id", "username"),
+            "has_more": len(rows) > limit, "next_cursor": cursor, "revision": revision}
+
+
+def _review_revision(db, refund_id: str) -> str:
+    row = db.execute(
+        "SELECT (SELECT COALESCE(MAX(id),0) FROM after_sales_audit WHERE refund_id=?) AS audit, "
+        "(SELECT COALESCE(MAX(id),0) FROM workbench_actions WHERE refund_id=?) AS decision",
+        (refund_id, refund_id),
+    ).fetchone()
+    return hashlib.sha256(f"review-v1:{refund_id}:{row['audit']}:{row['decision']}".encode()).hexdigest()
+
+
 def admin_refunds(limit: int, offset: int, status: str = "") -> list[dict]:
     with closing(_connect()) as db:
         rows = db.execute(
@@ -552,6 +616,7 @@ def admin_business_events(limit: int, offset: int = 0) -> list[dict]:
 def get_refund_review(refund_id: str) -> dict | None:
     """客服工作台：单个退款申请详情（含订单与关联工单）。"""
     with closing(_connect()) as db:
+        db.execute("BEGIN")
         row = db.execute(
             """
             SELECT r.id, r.order_id, r.user_id, r.reason, r.status, r.application_type, r.policy_action, r.policy_reason, r.policy_ref,
@@ -564,9 +629,10 @@ def get_refund_review(refund_id: str) -> dict | None:
             """,
             (refund_id,),
         ).fetchone()
+        revision = _review_revision(db, refund_id)
     if row is None:
         return None
-    return _enrich_usernames([{**dict(row), "mock": True}], "user_id", "username")[0]
+    return _enrich_usernames([{**dict(row), "mock": True, "review_revision": revision}], "user_id", "username")[0]
 
 
 def list_refund_actions(refund_id: str) -> list[dict]:
@@ -799,7 +865,7 @@ def get_handoff_history(
 
 
 def record_refund_decision(
-    refund_id: str, action: str, note: str, operator_id: str, operator_name: str = ""
+    refund_id: str, action: str, note: str, operator_id: str, operator_name: str = "", *, expected_revision: str | None = None
 ) -> dict:
     """人工决定：批准 / 拒绝 / 需补充信息，联动工单状态并写审计。
 
@@ -827,6 +893,8 @@ def record_refund_decision(
         ).fetchone()
         if not refund:
             return {"error": "refund_not_found", "message": "退款申请不存在"}
+        if expected_revision is not None and expected_revision != _review_revision(db, refund_id):
+            return {"error": "review_conflict", "message": "申请或补充材料已被更新，请刷新详情核对后重新审核"}
         if refund["status"] != "pending_review":
             last = db.execute(
                 "SELECT id, action, note FROM workbench_actions WHERE refund_id = ? ORDER BY id DESC LIMIT 1",

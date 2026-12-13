@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { catchUpTicketMessages, mergeTicketMessages, confirmsPendingReply, readTicketPage } from "./ticketDelivery.js";
 
-export default function TicketConversation({ ticketId, user, staff = false, refreshKey = 0, onTicketChange, onBusyChange }) {
+export default function TicketConversation({ ticketId, user, staff = false, embedded = false, refreshKey = 0, onTicketChange, onBusyChange }) {
   const base = `${staff ? "/api/workbench/tickets" : "/api/tickets"}/${encodeURIComponent(ticketId)}/messages`;
   const [ticket, setTicket] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -158,10 +158,16 @@ export default function TicketConversation({ ticketId, user, staff = false, refr
     </div>
     {readError && <p className="error" role="alert">{readError}；记录保留，正在重试更新。</p>}
     {loading && <p className="muted">正在加载对话...</p>}
-    <div className="panel-card ticket-thread" ref={container}>
+    <div className={embedded ? "human-message-list" : "panel-card ticket-thread"} ref={container}>
       {older && <button type="button" className="text-button" disabled={loadingOlder} onClick={loadOlder}>{loadingOlder ? "正在加载..." : "加载更早对话"}</button>}
       {!loading && ticket && messages.length === 0 && <p className="muted">暂无对话。</p>}
-      {messages.map((message) => <div key={message.id} className={`ticket-msg ${message.sender_role}`}>
+      {messages.map((message) => embedded ? <div key={message.id} className={`message-row ${message.sender_role === "user" ? "user" : "assistant"}`}>
+        <div className="avatar">{message.sender_role === "user" ? user.username[0].toUpperCase() : "客服"}</div>
+        <div className="bubble-wrap">
+          <span className="ticket-msg-meta">{message.sender_name} · {new Date(message.created_at).toLocaleString("zh-CN")}</span>
+          <div className="bubble">{message.content}</div>
+        </div>
+      </div> : <div key={message.id} className={`ticket-msg ${message.sender_role}`}>
         <span className="ticket-msg-meta">{message.sender_role === "agent" ? "客服" : "客户"} {message.sender_name} · {new Date(message.created_at).toLocaleString("zh-CN")}</span>
         <p>{message.content}</p>
       </div>)}

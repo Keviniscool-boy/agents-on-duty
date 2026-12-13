@@ -6,6 +6,7 @@ import { readTicketPage } from "./ticketDelivery.js";
 import { resumeNotice } from "./recoveryFeedback.js";
 import TicketActionHistory from "./TicketActionHistory.jsx";
 import { useRefundQueue } from "./useRefundQueue.js";
+import ConversationContext from "./ConversationContext.jsx";
 
 const refundStatus = {
   pending_review: "待人工审核",
@@ -30,7 +31,10 @@ function fmtTime(value) {
 
 export default function WorkbenchPanel({ user }) {
   const [queue, setQueue] = useState("refunds");
-  const refundQueue = useRefundQueue({ watch: queue === "refunds" });
+  const [refundFilter, setRefundFilter] = useState("");
+  const [refundQuery, setRefundQuery] = useState("");
+  const [refundSearch, setRefundSearch] = useState("");
+  const refundQueue = useRefundQueue({ watch: queue === "refunds", status: refundFilter, query: refundQuery });
   const refunds = refundQueue.refunds;
   const [ticketFilter, setTicketFilter] = useState("");
   const [assignment, setAssignment] = useState("all");
@@ -71,7 +75,7 @@ export default function WorkbenchPanel({ user }) {
     if (changed) { setDetail(null); setNote(""); setNotice(""); }
     setDetailLoading(true);
     try {
-      const data = await readTicketPage((signal) => api(`/api/workbench/refunds/${encodeURIComponent(refundId)}`, { signal }), controller);
+      const data = await readTicketPage((signal) => api(`/api/workbench/refunds/${encodeURIComponent(refundId)}?include_history=false`, { signal }), controller);
       if (version !== refundReadVersionRef.current || controller.signal.aborted) return false;
       setDetail(data);
       setDetailStale(false);
@@ -109,7 +113,7 @@ export default function WorkbenchPanel({ user }) {
     try {
       const result = await api(`/api/workbench/refunds/${encodeURIComponent(detail.refund.id)}/decision`, {
         method: "POST",
-        body: JSON.stringify({ action, note: note.trim() }),
+        body: JSON.stringify({ action, note: note.trim(), expected_revision: detail.refund.review_revision }),
       });
       setNote("");
       setDetailStale(true);
@@ -118,6 +122,7 @@ export default function WorkbenchPanel({ user }) {
         ? resumeNotice({ resumed: result.resumed, pending: result.resume_pending, retry_after: result.resume_retry_after }) : "状态已更新。");
       if (!refreshed) setError("决定已保存，最新队列或详情读取失败，请刷新后继续审核。");
     } catch (err) {
+      if (err.status === 409) setDetailStale(true);
       setError(err.message);
     } finally {
       setBusy(false);
@@ -203,6 +208,14 @@ export default function WorkbenchPanel({ user }) {
       </nav>
       {queue === "refunds" && <>
       <h3>退款申请</h3>
+      <form className="after-sales-actions" onSubmit={(event) => { event.preventDefault(); setRefundQuery(refundSearch.trim()); }}>
+        <label>退款状态 <select disabled={busy || detailLoading} value={refundFilter} onChange={(event) => setRefundFilter(event.target.value)}>
+          <option value="">全部状态</option><option value="reviewable">待客服审核</option><option value="waiting_customer">待客户补充</option><option value="pending_review">所有未结申请</option><option value="approved">已批准</option><option value="rejected">已拒绝</option><option value="cancelled">已撤回</option><option value="completed">已完成</option>
+        </select></label>
+        <label>查找退款 <input maxLength={128} value={refundSearch} disabled={busy} onChange={(event) => setRefundSearch(event.target.value)} placeholder="完整退款号 / 订单号 / 用户 ID" /></label>
+        <button type="submit" className="text-button" disabled={busy}>查询</button>
+        <button type="button" className="text-button" disabled={busy} onClick={() => { setRefundSearch(""); setRefundQuery(""); setRefundFilter(""); }}>重置筛选</button>
+      </form>
       <p className="muted">页面可见时自动检查新申请、客户补充材料与审核状态变化。</p>
       {refundQueue.updatesAvailable && <p className="after-sales-notice" role="status">退款队列有新申请、补充材料或状态变化。更新后继续审核，当前选择与备注保留。 <button type="button" className="text-button" disabled={busy || refundQueue.loading || detailLoading} onClick={loadList}>更新退款队列</button></p>}
       {refundQueue.updateError && <p className="error" role="alert">检查退款队列更新失败：{refundQueue.updateError}。现有列表与草稿保留，稍后自动重试。</p>}
@@ -214,7 +227,7 @@ export default function WorkbenchPanel({ user }) {
         {refunds.map((refund) => (
           <article className={`after-sales-row ${detail?.refund.id === refund.id ? "active" : ""}`} key={refund.id} data-status={refund.status}>
             <button className="text-button" disabled={busy} onClick={() => openDetail(refund.id)}>
-              <strong>{refundStatus[refund.status] || refund.status}</strong>
+              <strong>{refund.status === "pending_review" && refund.ticket_status === "processing" ? "待客户补充" : refundStatus[refund.status] || refund.status}</strong>
               <p>{refund.id}</p>
               <span>{refund.username || refund.user_id} · {fmtTime(refund.created_at)} · 订单 {refund.order_id} · {refund.reason}</span>
             </button>
@@ -222,6 +235,7 @@ export default function WorkbenchPanel({ user }) {
         ))}
         {!refundQueue.loading && !refundQueue.error && refunds.length === 0 && <p className="muted">暂无退款申请</p>}
       </div>
+      {refundQueue.cursor && <button className="text-button" disabled={busy || refundQueue.loading} onClick={refundQueue.loadMore}>加载更多退款</button>}
 
       {detail && (
         <>
@@ -242,16 +256,7 @@ export default function WorkbenchPanel({ user }) {
             )}
           </section>
 
-          {detail.history?.length > 0 && (
-            <>
-              <h3>会话历史</h3>
-              <section className="panel-card">
-                {detail.history.slice(-6).map((message, index) => (
-                  <p key={index}><strong>{message.role === "user" ? "客户" : "Agent"}：</strong>{message.content}</p>
-                ))}
-              </section>
-            </>
-          )}
+          <ConversationContext key={`refund-context:${detail.refund.id}`} path={`/api/workbench/refunds/${encodeURIComponent(detail.refund.id)}/context/page`} />
 
           {detail.handoff?.tool_results?.length > 0 && <>
             <h3>工具结果</h3>
@@ -355,6 +360,7 @@ export default function WorkbenchPanel({ user }) {
           </section>
 
           <h3>工单对话</h3>
+          <ConversationContext key={`ticket-context:${selectedTicket.ticket_id}`} path={`/api/workbench/tickets/${encodeURIComponent(selectedTicket.ticket_id)}/context/page`} />
           <TicketConversation key={selectedTicket.ticket_id} ticketId={selectedTicket.ticket_id} user={user} staff refreshKey={conversationRefresh} onBusyChange={setBusy}
             onTicketChange={(ticket) => { setSelectedTicket(ticket); ticketQueue.update(ticket); }} />
 

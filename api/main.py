@@ -84,6 +84,7 @@ from storage.after_sales import (
     list_orders,
     list_refund_actions,
     read_refund_queue,
+    read_refund_page,
     refund_queue_revision,
     list_refunds,
     read_refund_updates,
@@ -99,6 +100,7 @@ from tools.ticket_store import (
     TicketConflict,
     add_ticket_message,
     get_ticket,
+    get_session_handoff,
     list_ticket_messages,
     list_ticket_actions,
     list_tickets,
@@ -283,6 +285,7 @@ class ChatRequest(BaseModel):
 class DecisionRequest(BaseModel):
     action: str
     note: str = ""
+    expected_revision: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]+$")
 
 
 class TicketStatusRequest(BaseModel):
@@ -456,6 +459,41 @@ async def call_tool(
         arguments=arguments,
     )
     return result.model_dump()
+
+
+@app.get("/api/sessions/{session_id}/handoff")
+async def session_handoff(session_id: str, current_user: dict = Depends(get_current_user)):
+    if not await call_storage(user_owns_session, session_id, current_user["id"]):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户")
+    try:
+        ticket = await call_storage(get_session_handoff, current_user["id"], session_id)
+        return JSONResponse({"ticket": ticket}, headers={"Cache-Control": "no-store"})
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="人工服务状态暂不可用，请重试") from exc
+
+
+async def _staff_history_page(session_id, user_id, limit, before):
+    if not session_id:
+        return {"messages": [], "next_cursor": None, "has_more": False}
+    if not await call_storage(user_owns_session, session_id, user_id):
+        raise HTTPException(status_code=409, detail="关联会话无效")
+    try:
+        result = await asyncio.to_thread(read_history_page, mysql_store, session_id, user_id, limit, before)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except InvalidHistoryCursor as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (MySQLUnavailableError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="关联会话暂不可用，请重试") from exc
+
+
+@app.get("/api/workbench/tickets/{ticket_id}/context/page")
+async def ticket_context_page(
+    ticket_id: str, limit: int = Query(20, ge=1, le=100),
+    before: str | None = Query(None, min_length=1, max_length=1024),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    ticket = await call_storage(_load_ticket_or_404, ticket_id)
+    return await _staff_history_page(ticket.get("session_id"), ticket.get("user_id"), limit, before)
 
 
 @app.get("/api/tickets")
@@ -908,6 +946,34 @@ def workbench_refunds(operator: dict = Depends(require_role("agent", "admin"))):
         raise HTTPException(status_code=503, detail="退款队列暂时无法读取，请稍后重试") from exc
 
 
+@app.get("/api/workbench/refunds/page")
+def workbench_refund_page(
+    limit: int = Query(30, ge=1, le=100),
+    status: str = Query("", pattern="^(|pending_review|waiting_customer|reviewable|cancelled|approved|rejected|completed)$"),
+    query: str = Query("", max_length=128),
+    before: str | None = Query(None, min_length=1, max_length=4096),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    try:
+        return JSONResponse(read_refund_page(limit=limit, status=status, query=query, before=before), headers={"Cache-Control": "no-store"})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="退款队列暂时无法读取，请重试") from exc
+
+
+@app.get("/api/workbench/refunds/{refund_id}/context/page")
+async def refund_context_page(
+    refund_id: str, limit: int = Query(20, ge=1, le=100),
+    before: str | None = Query(None, min_length=1, max_length=1024),
+    operator: dict = Depends(require_role("agent", "admin")),
+):
+    review = await call_storage(get_refund_review, refund_id)
+    if review is None:
+        raise HTTPException(status_code=404, detail="退款申请不存在")
+    return await _staff_history_page(review.get("session_id"), review["user_id"], limit, before)
+
+
 @app.get("/api/workbench/refunds/updates")
 def workbench_refund_updates(operator: dict = Depends(require_role("agent", "admin"))):
     """A small change marker; no queue rows, customer content or graph reads."""
@@ -968,6 +1034,7 @@ def workbench_ticket_release(
 @app.get("/api/workbench/refunds/{refund_id}")
 async def workbench_refund_detail(
     refund_id: str,
+    include_history: bool = True,
     operator: dict = Depends(require_role("agent", "admin")),
 ):
     """工作台详情：申请 + 订单 + 审计 + 暂停线程的交接单 + 会话历史。
@@ -1004,7 +1071,7 @@ async def workbench_refund_detail(
                     handoff_payload = payload
                     break
     history = (
-        await _session_history(session_id, review["user_id"]) if session_id else []
+        await _session_history(session_id, review["user_id"]) if session_id and include_history else []
     )
     return {
         "refund": review,
@@ -1082,13 +1149,14 @@ async def decide_refund(
         request.note,
         operator["id"],
         operator["username"],
+        **({"expected_revision": request.expected_revision} if request.expected_revision is not None else {}),
     )
     if "error" in result:
         code = (
             404
             if result["error"] == "refund_not_found"
             else 409
-            if result["error"] == "invalid_state"
+            if result["error"] in {"invalid_state", "review_conflict"}
             else 400
         )
         raise HTTPException(status_code=code, detail=result)
@@ -1330,6 +1398,12 @@ async def _prepare_chat(
     # A completed or paused turn may have lost only its delivery confirmation.
     # Recover that confirmation before the guards for a *new* business request.
     recover_confirmation = same_turn and (interrupted or not state.next)
+    handoff = await call_storage(get_session_handoff, current_user["id"], session_id)
+    if not same_turn and handoff and handoff.get("status") != "resolved":
+        raise HTTPException(status_code=409, detail={
+            "error": "human_service_active", "ticket_id": handoff["ticket_id"],
+            "message": "当前会话已转人工，请在本会话的人工服务区域继续留言",
+        })
     # 三层暂停防护：outbox 未完成 / 会话有待审申请 / 检查点仍有中断点。
     if not recover_confirmation and await asyncio.to_thread(has_pending_handoff, session_id, current_user["id"]):
         raise HTTPException(status_code=409, detail="人工审核结果正在恢复，请稍后重试")

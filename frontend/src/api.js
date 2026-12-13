@@ -18,7 +18,10 @@ export async function api(path, options = {}) {
     window.dispatchEvent(new Event("auth-expired"));
   }
   if (!response.ok) {
-    throw new Error(requestErrorMessage(data.detail, response.headers.get("Retry-After")));
+    const error = new Error(requestErrorMessage(data.detail, response.headers.get("Retry-After")));
+    error.status = response.status;
+    error.code = data.detail?.error;
+    throw error;
   }
   return data;
 }
