@@ -2,6 +2,31 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRefundQueue } from "./refundQueue.js";
 
+test("refund paging appends without duplicates and retains its cursor after failure", async () => {
+  let state, fail = true;
+  const queue = createRefundQueue({
+    readQueue: async (_signal, before) => {
+      if (!before) return { refunds: [{ id: "new" }], revision: "one", next_cursor: "older" };
+      assert.equal(before, "older");
+      if (fail) throw new Error("offline");
+      return { refunds: [{ id: "new" }, { id: "old" }], revision: "two", next_cursor: null };
+    },
+    readRevision: async () => ({ revision: "two" }), onChange: (value) => { state = value; },
+  });
+  await queue.refresh();
+  await queue.loadMore();
+  assert.equal(state.cursor, "older");
+  assert.deepEqual(state.refunds, [{ id: "new" }]);
+  fail = false;
+  await queue.loadMore();
+  assert.deepEqual(state.refunds, [{ id: "new" }, { id: "old" }]);
+  assert.equal(state.cursor, null);
+  assert.equal(state.updatesAvailable, true);
+  await queue.refresh();
+  assert.equal(state.cursor, "older");
+  queue.dispose();
+});
+
 test("queue changes signal an update without replacing the operator's list", async () => {
   let state, revision = "first", reads = 0;
   const queue = createRefundQueue({

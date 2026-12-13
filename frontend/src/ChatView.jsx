@@ -14,6 +14,8 @@ import { prependHistoryPage } from "./historyPages.js";
 import AfterSales from "./AfterSales.jsx";
 import WorkbenchPanel from "./WorkbenchPanel.jsx";
 import AdminPanel from "./AdminPanel.jsx";
+import TicketConversation from "./TicketConversation.jsx";
+import { readTicketPage } from "./ticketDelivery.js";
 
 const ORDER_STATUS_LABELS = {
   delivered: "已签收",
@@ -175,7 +177,12 @@ function TraceChips({ meta }) {
 }
 
 export default function ChatView({ user, onLogout }) {
-  const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
+  const sessionStorageKey = `smart-cs-session:${user.id}`;
+  const [sessionId, setSessionId] = useState(() => sessionStorage.getItem(sessionStorageKey) || crypto.randomUUID());
+  const [handoffTicket, setHandoffTicket] = useState(null);
+  const [handoffLoading, setHandoffLoading] = useState(() => !!sessionStorage.getItem(sessionStorageKey));
+  const [handoffError, setHandoffError] = useState("");
+  const handoffReadRef = useRef(null), handoffVersionRef = useRef(0), restoredRef = useRef(false);
   const [sessions, setSessions] = useState([]);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
@@ -204,6 +211,25 @@ export default function ChatView({ user, onLogout }) {
     setSessions(data.sessions || []);
   }, []);
 
+  const refreshHandoff = useCallback(async (id, { allowMissing = false } = {}) => {
+    handoffReadRef.current?.abort();
+    const controller = new AbortController(), version = ++handoffVersionRef.current;
+    handoffReadRef.current = controller;
+    setHandoffLoading(true); setHandoffError("");
+    try {
+      const result = await readTicketPage((signal) => api(`/api/sessions/${encodeURIComponent(id)}/handoff`, { signal }), controller);
+      if (version !== handoffVersionRef.current || controller.signal.aborted) return;
+      setHandoffTicket(result.ticket);
+    } catch (err) {
+      if (version === handoffVersionRef.current && (!controller.signal.aborted || err.name === "TimeoutError")) {
+        if (allowMissing && err.status === 403) setHandoffTicket(null);
+        else setHandoffError("人工服务状态读取失败，请重试后继续发送。");
+      }
+    } finally { if (version === handoffVersionRef.current) setHandoffLoading(false); }
+  }, []);
+
+  useEffect(() => () => { ++handoffVersionRef.current; handoffReadRef.current?.abort(); }, []);
+
   const loadHistory = useCallback(async (id) => {
     if (sendingRef.current) return;
     const version = ++historyVersionRef.current;
@@ -216,18 +242,29 @@ export default function ChatView({ user, onLogout }) {
     setShowNav(false);
     setLoadingHistory(true);
     setError("");
+    setHandoffTicket(null);
+    const handoffRead = refreshHandoff(id);
     try {
       const data = await api(`/api/history/${encodeURIComponent(id)}/messages`);
       if (version !== historyVersionRef.current) return;
       setSessionId(id);
       setMessages(data.messages || []);
       setHistoryCursor(data.next_cursor || null);
+      sessionStorage.setItem(sessionStorageKey, id);
     } catch (err) {
       if (version === historyVersionRef.current) setError(err.message);
     } finally {
+      await handoffRead;
       if (version === historyVersionRef.current) setLoadingHistory(false);
     }
-  }, []);
+  }, [refreshHandoff, sessionStorageKey]);
+
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    const saved = sessionStorage.getItem(sessionStorageKey);
+    if (saved) loadHistory(saved);
+  }, [loadHistory, sessionStorageKey]);
 
   async function loadOlderHistory() {
     if (!historyCursor || sendingRef.current || loadingHistory || loadingOlderRef.current) return;
@@ -272,7 +309,7 @@ export default function ChatView({ user, onLogout }) {
 
   async function sendMessage(message, { messageId } = {}) {
     message = (message ?? "").trim();
-    if (!message || sendingRef.current || loadingHistory || loadingOlderRef.current) return;
+    if (!message || sendingRef.current || loadingHistory || loadingOlderRef.current || handoffTicket || handoffLoading || handoffError) return;
     sendingRef.current = true;
     const id = messageId || crypto.randomUUID();
     const requestSession = sessionId;
@@ -336,11 +373,15 @@ export default function ChatView({ user, onLogout }) {
       ]);
       // A session-list error must not turn a confirmed answer into a failed send.
       refreshSessions().catch(() => setError("回复已保存，会话列表暂时无法刷新"));
+      sessionStorage.setItem(sessionStorageKey, requestSession);
+      await refreshHandoff(requestSession);
     } catch (err) {
       // 流式失败：保留本轮用户消息，明确报错并提供重试入口。
       const timedOut = err?.name === "AbortError";
       setMessages((old) => old.map((item) => item.message_id === id ? { ...item, status: "failed" } : item));
       setError(timedOut ? "连接超时或中断，请点击重试" : err.message || "请求失败，请稍后重试");
+      // The ticket may have been committed before the stream confirmation was lost.
+      await refreshHandoff(requestSession, { allowMissing: true });
     } finally {
       clearInterval(watchdog);
       sendingRef.current = false;
@@ -366,6 +407,10 @@ export default function ChatView({ user, onLogout }) {
     setShowAfterSales(false);
     setShowWorkbench(false);
     setShowNav(false);
+    ++handoffVersionRef.current;
+    handoffReadRef.current?.abort();
+    setHandoffTicket(null); setHandoffError(""); setHandoffLoading(false);
+    sessionStorage.removeItem(sessionStorageKey);
     setSessionId(crypto.randomUUID());
     setMessages([]);
     setError("");
@@ -503,8 +548,9 @@ export default function ChatView({ user, onLogout }) {
         {showAdmin && user.role === "admin" ? <AdminPanel /> : showWorkbench && isAgent ? <WorkbenchPanel user={user} /> : showAfterSales ? <AfterSales user={user} /> : <section className="chat-panel">
           <div className="chat-heading">
             <div>
-              <h2>智能客服</h2>
+              <h2>{handoffTicket ? "人工服务" : "智能客服"}</h2>
               <p className="chat-subtitle">{currentTitle}</p>
+              {handoffTicket && <p className="muted" role="status">{handoffTicket.ticket_id} · {handoffTicket.status === "resolved" ? "服务已结束" : handoffTicket.assigned_to_id ? `客服 ${handoffTicket.assigned_to || ""} 正在跟进` : "等待客服接入，可先留言"}</p>}
             </div>
           </div>
           <div className="messages" ref={messagesContainerRef}>
@@ -554,7 +600,7 @@ export default function ChatView({ user, onLogout }) {
                       <TraceChips meta={message.meta} />
                     )}
                     {message.role === "user" && message.message_id &&
-                      ["failed", "pending"].includes(message.status) && !busy && (
+                      ["failed", "pending"].includes(message.status) && !busy && !handoffTicket && (
                       <div className="muted">
                         尚未确认回复
                         <button className="text-button retry-button" disabled={loadingHistory || loadingOlder}
@@ -582,14 +628,23 @@ export default function ChatView({ user, onLogout }) {
                 </div>
               </div>
             )}
+            {handoffTicket && <div className="inline-human-service">
+              <h3>人工服务对话</h3>
+              <p className="muted">你之前的问题会提供给客服。这里的留言直接发送给客服，不调用 AI。</p>
+              <TicketConversation embedded key={handoffTicket.ticket_id} ticketId={handoffTicket.ticket_id} user={user} onBusyChange={setBusy} onTicketChange={setHandoffTicket} />
+              {handoffTicket.status === "resolved" && <button className="text-button" onClick={newConversation}>开始新的智能会话</button>}
+            </div>}
             <div ref={messagesEndRef} />
           </div>
-          <form className="composer" onSubmit={send}>
+          {handoffLoading && <p className="muted" role="status">正在确认人工服务状态...</p>}
+          {handoffError && <p className="error" role="alert">{handoffError} <button className="text-button" onClick={() => refreshHandoff(sessionId)}>重试人工状态</button></p>}
+          {!handoffTicket && <form className="composer" onSubmit={send}>
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="输入你的问题，按 Enter 发送，Shift + Enter 换行"
               rows="1"
+              disabled={handoffLoading || !!handoffError || loadingHistory}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -597,17 +652,17 @@ export default function ChatView({ user, onLogout }) {
                 }
               }}
             />
-            <button className="send-button" disabled={busy || loadingHistory || loadingOlder || !input.trim()} title="发送">
+            <button className="send-button" disabled={busy || loadingHistory || loadingOlder || handoffLoading || !!handoffError || !input.trim()} title="发送">
               ↑
             </button>
-          </form>
+          </form>}
           {error && (
             <div className="composer-error" role="alert">
               <p className="error">{error}</p>
             </div>
           )}
           <p className="chat-footnote">
-            回答由 Agent 生成，请以系统记录和公开政策为准
+            {handoffTicket ? "人工服务消息在页面可见时自动更新" : "回答由 Agent 生成，请以系统记录和公开政策为准"}
           </p>
         </section>}
 

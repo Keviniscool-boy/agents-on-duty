@@ -28,7 +28,7 @@ Customers can view their orders and requests. Support agents can review the hand
 ## 🎯 Why it's worth reading
 
 - **Orders and after-sales:** Chat order cards for account-scoped demo orders, refund applications and cancellation, with automatic review progress and information requests. A failed refresh preserves records and does not misreport a saved action as failed.
-- **Human workbench:** Claim, reply, hand over, and resolve tickets. Refund queue changes prompt an update while preserving the selected review and draft. Customers see progress and the latest support reply automatically in My tickets, with retained records and retry on update failures.
+- **Human workbench:** Continue with support inside the original chat and restore it on reload. Staff can read the linked conversation, claim, reply, hand over, and resolve tickets. Refunds support pagination and filters; stale reviews are rejected while keeping the draft.
 - **Pause and resume:** A chat workflow pauses for review; a failed resume can be retried from the workbench.
 - **Admin workspace:** Manage account roles, browse refund tickets by status, inspect agent runs (nodes / tools / failures / fallbacks) and audit logs (roles / compliance / after-sales actions), and track pending and failed tickets.
 - **Knowledge answers:** Versioned after-sales / membership / logistics policies, hybrid keyword+vector retrieval with source snippets, and refusal + human-handoff guidance when evidence is missing or low-confidence.
@@ -62,7 +62,7 @@ docker compose up --build -d
 
 1. Register and sign in, then open **Orders & after-sales** to see your demo orders.
 2. Run `docker compose exec app python -m auth.bootstrap_admin <username>` and refresh the page to open the support workbench.
-3. Request a refund in chat or from the orders page, then review it in the workbench.
+3. Send `转人工` in chat, then claim and reply from the workbench. The customer stays in the same chat; My tickets remains available. For refunds, submit a request in chat or on the orders page, then review it in the workbench.
 
 Chat requests pause the agent workflow; requests created directly on the orders page have no chat thread to resume. See [After-sales workflow](docs/after-sales.md) for roles and recovery.
 
