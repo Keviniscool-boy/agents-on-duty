@@ -4,6 +4,7 @@ import { useTicketQueue } from "./useTicketQueue.js";
 import TicketConversation from "./TicketConversation.jsx";
 import { readTicketPage } from "./ticketDelivery.js";
 import { resumeNotice } from "./recoveryFeedback.js";
+import TicketActionHistory from "./TicketActionHistory.jsx";
 
 const refundStatus = {
   pending_review: "待人工审核",
@@ -35,7 +36,6 @@ export default function WorkbenchPanel({ user }) {
   const [conversationRefresh, setConversationRefresh] = useState(0);
   const [detail, setDetail] = useState(null);
   const [selectedTicket, setSelectedTicket] = useState(null);
-  const [ticketActions, setTicketActions] = useState([]);
   const selectedTicketIdRef = useRef(null);
   const ticketReadVersionRef = useRef(0);
   const [queue, setQueue] = useState("refunds");
@@ -48,10 +48,9 @@ export default function WorkbenchPanel({ user }) {
     const ticketId = selectedTicketIdRef.current;
     if (!ticketId) return;
     const version = ++ticketReadVersionRef.current;
-    const data = await readTicketPage((signal) => api(`/api/workbench/tickets/${encodeURIComponent(ticketId)}/messages/page?after=0&limit=1`, { signal }));
+    const data = await readTicketPage((signal) => api(`/api/workbench/tickets/${encodeURIComponent(ticketId)}/messages/page?after=0&limit=1&include_actions=false`, { signal }));
     if (selectedTicketIdRef.current !== ticketId || version !== ticketReadVersionRef.current) return;
     setSelectedTicket(data.ticket);
-    setTicketActions(data.actions || []);
   }, []);
 
   const loadList = useCallback(async () => {
@@ -128,7 +127,6 @@ export default function WorkbenchPanel({ user }) {
     if (busy) return;
     selectedTicketIdRef.current = ticket.ticket_id;
     setSelectedTicket(ticket);
-    setTicketActions([]);
     setError("");
     setNotice("");
     try {
@@ -320,7 +318,7 @@ export default function WorkbenchPanel({ user }) {
 
           <h3>工单对话</h3>
           <TicketConversation key={selectedTicket.ticket_id} ticketId={selectedTicket.ticket_id} user={user} staff refreshKey={conversationRefresh} onBusyChange={setBusy}
-            onTicketChange={(ticket, actions) => { setSelectedTicket(ticket); ticketQueue.update(ticket); if (actions) setTicketActions(actions); }} />
+            onTicketChange={(ticket) => { setSelectedTicket(ticket); ticketQueue.update(ticket); }} />
 
           {selectedTicket.status !== "resolved" && <div className="after-sales-actions">
             {canClaimTicket && <button className="primary" disabled={busy} onClick={() => updateTicketStatus("claim")}>认领并开始处理</button>}
@@ -328,9 +326,7 @@ export default function WorkbenchPanel({ user }) {
             {selectedTicket.status === "processing" && (ownsTicket || user?.role === "admin") && <button className="text-button" disabled={busy} onClick={() => updateTicketStatus("release")}>{ownsTicket ? "释放工单" : "管理员释放工单"}</button>}
           </div>}
 
-          {ticketActions.length > 0 && <><h3>处理记录</h3><section className="panel-card">
-            {ticketActions.map((action) => <p key={action.id}>{({ claim: "认领工单", release: "释放工单", resolve: "标记解决" })[action.action] || action.action} · {action.operator || action.operator_id} · {fmtTime(action.created_at)}</p>)}
-          </section></>}
+          <TicketActionHistory key={`history:${selectedTicket.ticket_id}`} ticketId={selectedTicket.ticket_id} revision={selectedTicket.updated_at || selectedTicket.created_at} refreshKey={conversationRefresh} />
         </>}
       </>}
     </section>

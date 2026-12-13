@@ -358,6 +358,33 @@ def list_ticket_actions(ticket_id: str, limit: int = 100) -> list[dict]:
         connection.close()
 
 
+def read_ticket_actions_page(ticket_id: str, limit: int = 30, *, before: int | None = None, after: int | None = None) -> dict:
+    """按追加记录的行号翻页，不因同时间戳或期间新增操作而漏掉旧记录。"""
+    if before is not None and after is not None:
+        raise ValueError("before 和 after 不能同时使用")
+    if not 1 <= limit <= 100 or (before is not None and not 0 < before < 2**63) or (after is not None and not 0 <= after < 2**63):
+        raise ValueError("处理记录分页参数无效")
+    ascending = after is not None
+    boundary = " AND id > ?" if ascending else " AND id < ?" if before is not None else ""
+    params = (ticket_id, *((after if ascending else before,) if boundary else ()), limit + 1)
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            "SELECT id, action, operator_id, operator, previous_owner_id, created_at FROM ticket_actions WHERE ticket_id=?"
+            + boundary + (" ORDER BY id ASC" if ascending else " ORDER BY id DESC") + " LIMIT ?",
+            params,
+        ).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        cursor = rows[-1][0] if has_more else None
+        if not ascending:
+            rows.reverse()
+        actions = [dict(zip(("id", "action", "operator_id", "operator", "previous_owner_id", "created_at"), row)) for row in rows]
+        return {"actions": actions, "has_more": has_more, "next_cursor": cursor}
+    finally:
+        connection.close()
+
+
 def _message_dict(ticket_id, row):
     message = dict(zip(("id", "sender_role", "sender_name", "content", "created_at"), row[:5]))
     message["ticket_id"] = ticket_id
