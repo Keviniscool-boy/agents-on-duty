@@ -77,6 +77,9 @@ def _connect() -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_ticket_messages_ticket ON ticket_messages(ticket_id, id)"
     )
     connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_messages_role ON ticket_messages(ticket_id, sender_role, id)"
+    )
+    connection.execute(
         """CREATE TABLE IF NOT EXISTS ticket_actions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL,
             action TEXT NOT NULL, operator_id TEXT NOT NULL, operator TEXT NOT NULL,
@@ -418,6 +421,39 @@ def read_ticket_messages_page(ticket_id: str, limit: int = 30, *, before: int | 
         connection.close()
 
 
+def _attach_latest_replies(connection, tickets):
+    """One indexed latest-agent-message lookup per returned ticket, in one query."""
+    if not tickets:
+        return tickets
+    values = ",".join("(?)" for _ in tickets)
+    rows = connection.execute(
+        f"WITH requested(ticket_id) AS (VALUES {values}) "
+        "SELECT m.ticket_id, m.id, m.content, m.sender_name, m.created_at FROM requested r "
+        "JOIN ticket_messages m ON m.id = (SELECT id FROM ticket_messages "
+        "WHERE ticket_id=r.ticket_id AND sender_role='agent' ORDER BY id DESC LIMIT 1)",
+        [ticket["ticket_id"] for ticket in tickets],
+    ).fetchall()
+    replies = {row[0]: dict(zip(("id", "content", "sender_name", "created_at"), row[1:])) for row in rows}
+    return [{**ticket, "latest_reply": replies.get(ticket["ticket_id"])} for ticket in tickets]
+
+
+def read_ticket_updates(*, user_id: str, ticket_ids: list[str]) -> dict:
+    """Only the authenticated customer's requested tickets; no foreign metadata."""
+    if not 1 <= len(ticket_ids) <= 100 or any(not isinstance(t, str) or not 1 <= len(t) <= 128 for t in ticket_ids):
+        raise ValueError("每次只能查询 1-100 个有效工单编号")
+    connection = _connect()
+    try:
+        connection.execute("BEGIN")
+        rows = connection.execute(
+            f"SELECT result_json FROM ticket_idempotency WHERE {_USER}=? "
+            f"AND json_extract(result_json, '$.ticket_id') IN ({','.join('?' for _ in ticket_ids)})",
+            (user_id, *ticket_ids),
+        ).fetchall()
+        return {"tickets": _attach_latest_replies(connection, [_normalize_ticket(json.loads(row[0])) for row in rows])}
+    finally:
+        connection.close()
+
+
 def read_ticket_page(*, user_id: str | None = None, operator_id: str = "", assignment: str = "all", status: str = "", limit: int = 30, before: str | None = None) -> dict:
     if not 1 <= limit <= 100 or assignment not in {"all", "mine", "unassigned"}:
         raise ValueError("工单分页参数无效")
@@ -448,6 +484,7 @@ def read_ticket_page(*, user_id: str | None = None, operator_id: str = "", assig
         params.extend((created, key))
     connection = _connect()
     try:
+        connection.execute("BEGIN")
         rows = connection.execute(
             "SELECT result_json, idempotency_key FROM ticket_idempotency"
             + (" WHERE " + " AND ".join(where) if where else "")
@@ -455,6 +492,8 @@ def read_ticket_page(*, user_id: str | None = None, operator_id: str = "", assig
         ).fetchall()
         has_more = len(rows) > limit
         tickets = [_normalize_ticket(json.loads(row[0])) for row in rows[:limit]]
+        if user_id is not None:
+            tickets = _attach_latest_replies(connection, tickets)
         cursor = None
         if has_more:
             payload = {"v": 1, "scope": scope, "k": [tickets[-1].get("created_at") or "", rows[limit-1][1]]}

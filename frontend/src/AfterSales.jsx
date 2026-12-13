@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { useTicketQueue } from "./useTicketQueue.js";
+import { useCustomerTickets } from "./useCustomerTickets.js";
 import TicketConversation from "./TicketConversation.jsx";
 
 const orderStatus = { delivered: "已签收", cancelled: "已取消", paid: "已支付", shipped: "已发货" };
@@ -10,7 +10,7 @@ const ticketStatus = { pending: "待处理", processing: "处理中", resolved: 
 export default function AfterSales({ user }) {
   const [orders, setOrders] = useState([]);
   const [refunds, setRefunds] = useState([]);
-  const ticketQueue = useTicketQueue("/api/tickets/page");
+  const ticketQueue = useCustomerTickets();
   const tickets = ticketQueue.tickets;
   const [selected, setSelected] = useState("");
   const [reason, setReason] = useState("");
@@ -137,8 +137,10 @@ export default function AfterSales({ user }) {
           {refunds.length === 0 && <p className="muted">暂无退款申请</p>}
         </div>
         <h3>我的工单</h3>
+        <p className="muted">页面可见时自动更新已加载工单的进度和最新客服回复。新提交的工单可刷新列表查看。</p>
         <button className="text-button" disabled={busy || ticketQueue.loading} onClick={ticketQueue.refresh}>刷新工单列表</button>
         {ticketQueue.error && <p className="error" role="alert">{ticketQueue.error}</p>}
+        {ticketQueue.updateError && <p className="error" role="alert">进度更新失败：{ticketQueue.updateError}。现有记录保留，稍后自动重试。 <button type="button" className="text-button" onClick={ticketQueue.retry}>重试更新</button></p>}
         {ticketQueue.loading && <p className="muted">正在加载工单...</p>}
         <div className="after-sales-list">
           {tickets.map((ticket) => <article className="after-sales-row" key={ticket.ticket_id} data-status={ticket.status}>
@@ -148,6 +150,11 @@ export default function AfterSales({ user }) {
               <span>{ticket.title}</span>
               <p className="muted">创建于 {new Date(ticket.created_at).toLocaleString("zh-CN")}</p>
               {ticket.assigned_to && <p>负责客服：{ticket.assigned_to}</p>}
+              {ticket.latest_reply && <div className="panel-card" aria-label="最新客服回复">
+                <strong>最新客服回复</strong>
+                <p>{ticket.latest_reply.content.slice(0, 160)}{ticket.latest_reply.content.length > 160 ? "…" : ""}</p>
+                <span className="muted">{new Date(ticket.latest_reply.created_at).toLocaleString("zh-CN")}</span>
+              </div>}
               <button type="button" className="text-button" disabled={busy} onClick={() => toggleTicketThread(ticket.ticket_id)}>
                 {openTicketId === ticket.ticket_id ? "收起对话" : ticket.status === "resolved" ? "查看对话" : "查看对话 / 追问"}
               </button>
