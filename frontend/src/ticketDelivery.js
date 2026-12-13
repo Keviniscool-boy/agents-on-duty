@@ -15,7 +15,7 @@ export async function readTicketPage(request, controller = new AbortController()
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   try { return await request(controller.signal); }
   catch (error) {
-    if (timedOut) throw new Error("读取工单超时，请重试更新");
+    if (timedOut) throw new DOMException("读取工单超时，请重试更新", "TimeoutError");
     throw error;
   } finally { clearTimeout(timer); }
 }

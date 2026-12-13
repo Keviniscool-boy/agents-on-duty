@@ -104,6 +104,7 @@ from tools.ticket_store import (
     update_ticket_status,
     release_ticket,
     read_ticket_page,
+    read_ticket_updates,
     read_ticket_messages_page,
     read_ticket_actions_page,
 )
@@ -481,6 +482,20 @@ def user_ticket_page(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except sqlite3.Error as exc:
         raise HTTPException(status_code=503, detail="工单列表暂不可用，请稍后重试") from exc
+
+
+@app.get("/api/tickets/updates")
+def user_ticket_updates(
+    ticket_id: list[str] = Query(..., min_length=1, max_length=100),
+    current_user: dict = Depends(get_current_user),
+):
+    """批量同步当前用户已加载的工单进度与最新客服回复。"""
+    try:
+        return read_ticket_updates(user_id=current_user["id"], ticket_ids=ticket_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="工单进度暂不可用，请稍后重试") from exc
 
 
 @app.get("/api/workbench/tickets/page")

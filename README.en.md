@@ -28,7 +28,7 @@ Customers can view their orders and requests. Support agents can review the hand
 ## 🎯 Why it's worth reading
 
 - **Orders and after-sales:** Chat order cards for account-scoped demo orders, refund applications, cancellation, and idempotent retries.
-- **Human workbench:** Review the request and conversation, ask for more information, approve, or reject.
+- **Human workbench:** Claim, reply, hand over, and resolve tickets. Customers see progress and the latest support reply automatically in My tickets, with retained records and retry on update failures.
 - **Pause and resume:** A chat workflow pauses for review; a failed resume can be retried from the workbench.
 - **Admin workspace:** Manage account roles, browse refund tickets by status, inspect agent runs (nodes / tools / failures / fallbacks) and audit logs (roles / compliance / after-sales actions), and track pending and failed tickets.
 - **Knowledge answers:** Versioned after-sales / membership / logistics policies, hybrid keyword+vector retrieval with source snippets, and refusal + human-handoff guidance when evidence is missing or low-confidence.
