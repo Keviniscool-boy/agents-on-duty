@@ -9,6 +9,7 @@ from langgraph.graph.message import add_messages
 
 from agents.compliance_checker import COMPLIANCE_BLOCKED_REPLY, ComplianceCheckerAgent
 from agents.fallback import FallbackAgent
+from agents.order_reads import order_read_command
 from agents.knowledge_rag import KnowledgeRAGAgent
 from agents.synthesizer import SynthesizerAgent
 from agents.ticket_handler import TicketHandlerAgent
@@ -105,6 +106,9 @@ class SupervisorNode:
 
         # 明确要求人工服务：确定性转人工，不让模型自由决定是否建单。
         if TicketHandlerAgent.is_handoff_request(message):
+            return "ticket_handler"
+
+        if order_read_command(message):
             return "ticket_handler"
 
         # 订单号或明确的查询/工单动作应交给业务工具 Agent。
