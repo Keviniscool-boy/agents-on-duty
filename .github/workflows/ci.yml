@@ -114,3 +114,43 @@ jobs:
       - name: Stop container
         if: always()
         run: docker rm -f agents-on-duty-smoke || true
+
+  reception:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: evaluation/browser/package-lock.json
+      - name: Install acceptance browser
+        working-directory: evaluation/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Start isolated stack
+        run: python evaluation/reception_stack.py start
+      - name: Browser delivery, scroll and recovery regressions
+        run: node evaluation/reception_browser.cjs
+      - name: Seed synthetic capacity data and a persisted refund interrupt
+        run: |
+          docker cp evaluation/reception_fixture.py aod-reception-live:/tmp/reception_fixture.py
+          docker exec -e PYTHONPATH=/app aod-reception-live python /tmp/reception_fixture.py
+          docker cp aod-reception-live:/tmp/reception-fixture.json evaluation/results/reception/fixture.json
+      - name: Forced recreation and concurrent reception acceptance
+        run: python evaluation/reception_service.py --allow-recreate-isolated
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reception-acceptance
+          path: evaluation/results/reception/
+          if-no-files-found: ignore
+      - name: Remove isolated resources
+        if: always()
+        run: python evaluation/reception_stack.py stop

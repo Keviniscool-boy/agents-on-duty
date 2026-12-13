@@ -34,7 +34,7 @@ Customers can view their orders and requests. Support agents can review the hand
 - **Knowledge answers:** Versioned after-sales / membership / logistics policies, hybrid keyword+vector retrieval with source snippets, and refusal + human-handoff guidance when evidence is missing or low-confidence.
 - **Pi knowledge experiment:** An isolated Pi agent for multi-source retrieval and cited answers over the stable knowledge API/MCP; business workflows remain in LangGraph.
 - **Orchestration and resilience:** Supervisor routing, compliance checks, MCP tools, storage fallback, request trace IDs, and SSE progress.
-- **Testing and regression:** Versioned evaluation suites (RAG / routing / compliance / after-sales / Pi comparison) with dataset/corpus fingerprints, sample sizes, results and failure cases; CI includes a Docker build/start smoke test.
+- **Testing and regression:** Versioned evaluations plus isolated CI acceptance for message retries, human reception, container recreation and concurrent claims. [Reproduce the fault checks](docs/reception-reliability.md) (Chinese).
 
 ## 🚀 Quick Start
 

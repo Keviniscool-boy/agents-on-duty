@@ -182,12 +182,13 @@ export default function ChatView({ user, onLogout }) {
   const [handoffTicket, setHandoffTicket] = useState(null);
   const [handoffLoading, setHandoffLoading] = useState(() => !!sessionStorage.getItem(sessionStorageKey));
   const [handoffError, setHandoffError] = useState("");
-  const handoffReadRef = useRef(null), handoffVersionRef = useRef(0), restoredRef = useRef(false);
+  const handoffReadRef = useRef(null), handoffVersionRef = useRef(0);
   const [sessions, setSessions] = useState([]);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyLoadFailed, setHistoryLoadFailed] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyCursor, setHistoryCursor] = useState(null);
   const [historyError, setHistoryError] = useState("");
@@ -204,6 +205,7 @@ export default function ChatView({ user, onLogout }) {
   const scrollAnchorRef = useRef(null);
   const sendingRef = useRef(false);
   const historyVersionRef = useRef(0);
+  const historyReadRef = useRef(null);
   const loadingOlderRef = useRef(false);
 
   const refreshSessions = useCallback(async () => {
@@ -228,11 +230,17 @@ export default function ChatView({ user, onLogout }) {
     } finally { if (version === handoffVersionRef.current) setHandoffLoading(false); }
   }, []);
 
-  useEffect(() => () => { ++handoffVersionRef.current; handoffReadRef.current?.abort(); }, []);
+  useEffect(() => () => {
+    ++handoffVersionRef.current; handoffReadRef.current?.abort();
+    ++historyVersionRef.current; historyReadRef.current?.abort();
+  }, []);
 
   const loadHistory = useCallback(async (id) => {
     if (sendingRef.current) return;
     const version = ++historyVersionRef.current;
+    historyReadRef.current?.abort();
+    const controller = new AbortController();
+    historyReadRef.current = controller;
     loadingOlderRef.current = false;
     scrollAnchorRef.current = null;
     setLoadingOlder(false);
@@ -241,18 +249,28 @@ export default function ChatView({ user, onLogout }) {
     setShowWorkbench(false);
     setShowNav(false);
     setLoadingHistory(true);
+    setHistoryLoadFailed(false);
     setError("");
+    // Bind both history and human state to the selected session before either read.
+    // A failed read must never leave another conversation's messages on this ticket.
+    setSessionId(id);
+    setMessages([]);
+    setHistoryCursor(null);
+    sessionStorage.setItem(sessionStorageKey, id);
     setHandoffTicket(null);
     const handoffRead = refreshHandoff(id);
     try {
-      const data = await api(`/api/history/${encodeURIComponent(id)}/messages`);
+      const data = await readTicketPage((signal) => api(`/api/history/${encodeURIComponent(id)}/messages`, { signal }), controller);
       if (version !== historyVersionRef.current) return;
       setSessionId(id);
       setMessages(data.messages || []);
       setHistoryCursor(data.next_cursor || null);
       sessionStorage.setItem(sessionStorageKey, id);
     } catch (err) {
-      if (version === historyVersionRef.current) setError(err.message);
+      if (version === historyVersionRef.current) {
+        setHistoryLoadFailed(true);
+        setError("当前会话记录读取失败，请重试。已保存的消息不会被删除。");
+      }
     } finally {
       await handoffRead;
       if (version === historyVersionRef.current) setLoadingHistory(false);
@@ -260,8 +278,6 @@ export default function ChatView({ user, onLogout }) {
   }, [refreshHandoff, sessionStorageKey]);
 
   useEffect(() => {
-    if (restoredRef.current) return;
-    restoredRef.current = true;
     const saved = sessionStorage.getItem(sessionStorageKey);
     if (saved) loadHistory(saved);
   }, [loadHistory, sessionStorageKey]);
@@ -309,7 +325,7 @@ export default function ChatView({ user, onLogout }) {
 
   async function sendMessage(message, { messageId } = {}) {
     message = (message ?? "").trim();
-    if (!message || sendingRef.current || loadingHistory || loadingOlderRef.current || handoffTicket || handoffLoading || handoffError) return;
+    if (!message || sendingRef.current || loadingHistory || historyLoadFailed || loadingOlderRef.current || handoffTicket || handoffLoading || handoffError) return;
     sendingRef.current = true;
     const id = messageId || crypto.randomUUID();
     const requestSession = sessionId;
@@ -397,6 +413,8 @@ export default function ChatView({ user, onLogout }) {
 
   function newConversation() {
     if (sendingRef.current) return;
+    historyReadRef.current?.abort();
+    setHistoryLoadFailed(false);
     ++historyVersionRef.current;
     loadingOlderRef.current = false;
     scrollAnchorRef.current = null;
@@ -563,7 +581,7 @@ export default function ChatView({ user, onLogout }) {
                 {historyError && <p className="error" role="alert">{historyError}</p>}
               </div>
             )}
-            {!loadingHistory && messages.length === 0 && (
+            {!loadingHistory && !historyLoadFailed && !handoffTicket && messages.length === 0 && (
               <div className="empty-state">
                 <h3>有什么可以帮你？</h3>
                 <p>可以咨询产品政策、查询订单或提交工单。</p>
@@ -631,7 +649,7 @@ export default function ChatView({ user, onLogout }) {
             {handoffTicket && <div className="inline-human-service">
               <h3>人工服务对话</h3>
               <p className="muted">你之前的问题会提供给客服。这里的留言直接发送给客服，不调用 AI。</p>
-              <TicketConversation embedded key={handoffTicket.ticket_id} ticketId={handoffTicket.ticket_id} user={user} onBusyChange={setBusy} onTicketChange={setHandoffTicket} />
+              <TicketConversation embedded scrollContainerRef={messagesContainerRef} key={handoffTicket.ticket_id} ticketId={handoffTicket.ticket_id} user={user} onBusyChange={setBusy} onTicketChange={setHandoffTicket} />
               {handoffTicket.status === "resolved" && <button className="text-button" onClick={newConversation}>开始新的智能会话</button>}
             </div>}
             <div ref={messagesEndRef} />
@@ -644,7 +662,7 @@ export default function ChatView({ user, onLogout }) {
               onChange={(e) => setInput(e.target.value)}
               placeholder="输入你的问题，按 Enter 发送，Shift + Enter 换行"
               rows="1"
-              disabled={handoffLoading || !!handoffError || loadingHistory}
+              disabled={handoffLoading || !!handoffError || loadingHistory || historyLoadFailed}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -652,13 +670,14 @@ export default function ChatView({ user, onLogout }) {
                 }
               }}
             />
-            <button className="send-button" disabled={busy || loadingHistory || loadingOlder || handoffLoading || !!handoffError || !input.trim()} title="发送">
+            <button className="send-button" disabled={busy || loadingHistory || historyLoadFailed || loadingOlder || handoffLoading || !!handoffError || !input.trim()} title="发送">
               ↑
             </button>
           </form>}
           {error && (
             <div className="composer-error" role="alert">
               <p className="error">{error}</p>
+              {historyLoadFailed && <button className="text-button" disabled={loadingHistory} onClick={() => loadHistory(sessionId)}>重试当前会话</button>}
             </div>
           )}
           <p className="chat-footnote">

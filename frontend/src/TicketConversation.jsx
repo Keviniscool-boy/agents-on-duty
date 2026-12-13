@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { catchUpTicketMessages, mergeTicketMessages, confirmsPendingReply, readTicketPage } from "./ticketDelivery.js";
 
-export default function TicketConversation({ ticketId, user, staff = false, embedded = false, refreshKey = 0, onTicketChange, onBusyChange }) {
+export default function TicketConversation({ ticketId, user, staff = false, embedded = false, scrollContainerRef, refreshKey = 0, onTicketChange, onBusyChange }) {
   const base = `${staff ? "/api/workbench/tickets" : "/api/tickets"}/${encodeURIComponent(ticketId)}/messages`;
   const [ticket, setTicket] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -20,10 +20,12 @@ export default function TicketConversation({ ticketId, user, staff = false, embe
   callbacks.current = { onTicketChange, onBusyChange };
   const refreshRef = useRef(null), container = useRef(null), anchor = useRef(null), stickBottom = useRef(true);
   const controllers = useRef(new Set());
+  // Embedded human messages share ChatView's scroller; the inner list has no overflow.
+  const scrollBox = () => embedded ? scrollContainerRef?.current : container.current;
 
   function apply(page, initial = false) {
     if (!alive.current) return;
-    const box = container.current;
+    const box = scrollBox();
     if (!anchor.current) stickBottom.current = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     const version = page.ticket.updated_at || page.ticket.created_at || "";
     if (version >= ticketVersion.current) {
@@ -92,7 +94,7 @@ export default function TicketConversation({ ticketId, user, staff = false, embe
   useEffect(() => { if (refreshKey) refreshRef.current?.(); }, [refreshKey]);
 
   useLayoutEffect(() => {
-    const box = container.current;
+    const box = scrollBox();
     if (!box) return;
     if (anchor.current) {
       box.scrollTop = anchor.current.top + box.scrollHeight - anchor.current.height;
@@ -107,7 +109,8 @@ export default function TicketConversation({ ticketId, user, staff = false, embe
     try {
       const page = await read(`?before=${older}`);
       if (!alive.current) return;
-      if (container.current) anchor.current = { top: container.current.scrollTop, height: container.current.scrollHeight };
+      const box = scrollBox();
+      if (box) anchor.current = { top: box.scrollTop, height: box.scrollHeight };
       apply(page);
       setOlder(page.next_cursor);
       setReadError("");

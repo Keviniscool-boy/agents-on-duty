@@ -1,0 +1,11 @@
+{
+  "name": "agents-on-duty-reception-browser",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test": "node ../reception_browser.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}
