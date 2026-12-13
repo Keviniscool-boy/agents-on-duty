@@ -13,6 +13,7 @@ from tools.ticket import ticket_create
 from storage.after_sales import apply_refund, list_orders
 from storage.async_io import call_storage
 from tracing.otel_config import trace_agent_call
+from agents.order_reads import order_read_command
 
 
 def _text_content(content) -> str:
@@ -161,6 +162,73 @@ class TicketHandlerAgent:
             },
         }
 
+    async def _read_orders(self, state: dict, command: tuple[str, str]) -> dict:
+        """Read current-user data through the same MCP/local tool boundary, without LLMs."""
+        from tracing.admin_audit import current_trace, record_event
+
+        tool_name, order_id = command
+        arguments = {"user_id": state["user_id"]}
+        if order_id:
+            arguments["order_id"] = order_id
+        request_id = str(uuid.uuid4())
+        arguments["request_id"] = request_id
+        fallback_used = self.mcp_client is None
+        error_type = "mcp_unavailable" if fallback_used else None
+        retry_count = 0
+        if fallback_used:
+            result = await call_storage(self._local_tool, tool_name, arguments)
+        else:
+            try:
+                result, retry_count = await self._call_with_retry(tool_name, arguments)
+            except (TimeoutError, ConnectionError, RuntimeError, OSError) as exc:
+                fallback_used = True
+                error_type = "timeout" if isinstance(exc, TimeoutError) else "mcp_error"
+                result = await call_storage(self._local_tool, tool_name, arguments)
+
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid order tool response")
+        if result.get("error"):
+            if result["error"] != "order_not_found":
+                raise RuntimeError("Order lookup failed")
+            reply = "订单不存在或无权访问，请核对订单号，或在「订单售后」查看自己的订单。"
+        elif tool_name == "order_list":
+            if not isinstance(result.get("orders"), list):
+                raise RuntimeError("Order list missing")
+            reply = (
+                "已查询到您的订单，请查看下方订单卡片。当前为演示订单数据。"
+                if result["orders"] else "您目前没有订单。"
+            )
+        else:
+            if result.get("order_id") != order_id:
+                raise RuntimeError("Order detail missing")
+            reply = (
+                "已查询到您的订单，请查看下方订单卡片。当前为演示订单数据，"
+                "尚未接入真实物流轨迹，无法提供实时物流进度。"
+            )
+        audit_context = current_trace()
+        if audit_context:
+            await call_storage(
+                record_event, kind="tool", action=tool_name,
+                outcome="fallback" if fallback_used else "success",
+                detail=f"retries={retry_count};error={error_type or 'none'};intent=order_read",
+                **audit_context,
+            )
+        return {
+            "messages": [AIMessage(content=reply)],
+            "final_response": reply,
+            "pending_handoff": {},
+            "handoff_decision": {},
+            "sub_results": {
+                "ticket_handler": reply,
+                "fixed_reply": reply,
+                "ticket_handler_tool_results": [{
+                    "tool": tool_name, "request_id": request_id,
+                    "error_type": error_type, "fallback_used": fallback_used,
+                    "retry_count": retry_count, "result": result,
+                }],
+            },
+        }
+
     async def _call_mcp_tool(
         self,
         tool_name: str,
@@ -273,6 +341,9 @@ class TicketHandlerAgent:
         )
         if self.is_handoff_request(user_message):
             return await self._create_handoff_ticket(state, user_message)
+        command = order_read_command(user_message)
+        if command:
+            return await self._read_orders(state, command)
 
         messages = [
             SystemMessage(
