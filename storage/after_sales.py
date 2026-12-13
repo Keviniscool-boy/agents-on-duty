@@ -451,9 +451,25 @@ def _enrich_usernames(rows: list[dict], id_field: str, target_field: str) -> lis
     return rows
 
 
-def list_refund_reviews() -> list[dict]:
-    """客服工作台：全部退款申请（含会话关联），按时间倒序。"""
+def _refund_queue_revision(db) -> str:
+    # All supported request, cancellation, information and decision writes append
+    # one of these audit rows in the same transaction. MAX uses their primary keys.
+    row = db.execute(
+        "SELECT (SELECT COALESCE(MAX(id), 0) FROM after_sales_audit) AS audit, "
+        "(SELECT COALESCE(MAX(id), 0) FROM workbench_actions) AS decision"
+    ).fetchone()
+    return hashlib.sha256(f"v1:{row['audit']}:{row['decision']}".encode()).hexdigest()
+
+
+def refund_queue_revision() -> str:
     with closing(_connect()) as db:
+        return _refund_queue_revision(db)
+
+
+def read_refund_queue() -> dict:
+    """Read queue rows and their change marker from the same SQLite snapshot."""
+    with closing(_connect()) as db:
+        db.execute("BEGIN")
         rows = db.execute(
             """
             SELECT r.id, r.order_id, r.user_id, r.reason, r.status, r.application_type, r.policy_action, r.policy_reason, r.policy_ref,
@@ -465,9 +481,14 @@ def list_refund_reviews() -> list[dict]:
             ORDER BY r.created_at DESC
             """
         ).fetchall()
-    return _enrich_usernames(
+        revision = _refund_queue_revision(db)
+    return {"refunds": _enrich_usernames(
         [{**dict(row), "mock": True} for row in rows], "user_id", "username"
-    )
+    ), "revision": revision}
+
+
+def list_refund_reviews() -> list[dict]:
+    return read_refund_queue()["refunds"]
 
 
 def admin_refunds(limit: int, offset: int, status: str = "") -> list[dict]:

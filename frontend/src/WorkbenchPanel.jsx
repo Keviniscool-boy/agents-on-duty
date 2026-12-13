@@ -5,6 +5,7 @@ import TicketConversation from "./TicketConversation.jsx";
 import { readTicketPage } from "./ticketDelivery.js";
 import { resumeNotice } from "./recoveryFeedback.js";
 import TicketActionHistory from "./TicketActionHistory.jsx";
+import { useRefundQueue } from "./useRefundQueue.js";
 
 const refundStatus = {
   pending_review: "待人工审核",
@@ -28,17 +29,23 @@ function fmtTime(value) {
 }
 
 export default function WorkbenchPanel({ user }) {
-  const [refunds, setRefunds] = useState([]);
+  const [queue, setQueue] = useState("refunds");
+  const refundQueue = useRefundQueue({ watch: queue === "refunds" });
+  const refunds = refundQueue.refunds;
   const [ticketFilter, setTicketFilter] = useState("");
   const [assignment, setAssignment] = useState("all");
-  const ticketQueue = useTicketQueue(`/api/workbench/tickets/page?status=${ticketFilter}&assignment=${assignment}`, { watch: true });
+  const ticketQueue = useTicketQueue(`/api/workbench/tickets/page?status=${ticketFilter}&assignment=${assignment}`, { watch: queue === "tickets" });
   const tickets = ticketQueue.tickets;
   const [conversationRefresh, setConversationRefresh] = useState(0);
   const [detail, setDetail] = useState(null);
   const [selectedTicket, setSelectedTicket] = useState(null);
   const selectedTicketIdRef = useRef(null);
   const ticketReadVersionRef = useRef(0);
-  const [queue, setQueue] = useState("refunds");
+  const selectedRefundIdRef = useRef(null);
+  const refundReadVersionRef = useRef(0);
+  const refundReadRef = useRef(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailStale, setDetailStale] = useState(false);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -53,32 +60,49 @@ export default function WorkbenchPanel({ user }) {
     setSelectedTicket(data.ticket);
   }, []);
 
+  const openDetail = useCallback(async (refundId) => {
+    const changed = selectedRefundIdRef.current !== refundId;
+    selectedRefundIdRef.current = refundId;
+    const version = ++refundReadVersionRef.current;
+    refundReadRef.current?.abort();
+    const controller = new AbortController();
+    refundReadRef.current = controller;
+    setError("");
+    if (changed) { setDetail(null); setNote(""); setNotice(""); }
+    setDetailLoading(true);
+    try {
+      const data = await readTicketPage((signal) => api(`/api/workbench/refunds/${encodeURIComponent(refundId)}`, { signal }), controller);
+      if (version !== refundReadVersionRef.current || controller.signal.aborted) return false;
+      setDetail(data);
+      setDetailStale(false);
+      return true;
+    } catch (err) {
+      if (version === refundReadVersionRef.current && (!controller.signal.aborted || err.name === "TimeoutError")) {
+        setError(err.name === "TimeoutError" ? "读取退款详情超时，请刷新重试" : err.message);
+        setDetailStale(true);
+      }
+      return false;
+    } finally {
+      if (version === refundReadVersionRef.current) { setDetailLoading(false); refundReadRef.current = null; }
+    }
+  }, []);
+
+  useEffect(() => () => { ++refundReadVersionRef.current; refundReadRef.current?.abort(); }, []);
+
   const loadList = useCallback(async () => {
-    const data = await api("/api/workbench/refunds");
-    setRefunds(data.refunds || []);
+    if (queue === "refunds") {
+      const page = await refundQueue.refresh();
+      if (!page) return false;
+      return selectedRefundIdRef.current ? openDetail(selectedRefundIdRef.current) : true;
+    }
     await ticketQueue.refresh();
     await refreshTicketMessages();
     setConversationRefresh((value) => value + 1);
-  }, [ticketQueue.refresh, refreshTicketMessages]);
-
-  useEffect(() => {
-    api("/api/workbench/refunds").then((data) => setRefunds(data.refunds || [])).catch((err) => setError(err.message));
-  }, []);
-
-  async function openDetail(refundId) {
-    setError("");
-    setNotice("");
-    try {
-      const data = await api(`/api/workbench/refunds/${encodeURIComponent(refundId)}`);
-      setDetail(data);
-      setNote("");
-    } catch (err) {
-      setError(err.message);
-    }
-  }
+    return true;
+  }, [queue, refundQueue.refresh, openDetail, ticketQueue.refresh, refreshTicketMessages]);
 
   async function decide(action) {
-    if (busy || !detail) return;
+    if (busy || !pending) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -88,10 +112,11 @@ export default function WorkbenchPanel({ user }) {
         body: JSON.stringify({ action, note: note.trim() }),
       });
       setNote("");
-      await loadList();
-      await openDetail(detail.refund.id);
+      setDetailStale(true);
+      const refreshed = await loadList();
       setNotice(action === "need_info" ? "已要求客户补充信息。" : result.resume_pending || result.resumed
         ? resumeNotice({ resumed: result.resumed, pending: result.resume_pending, retry_after: result.resume_retry_after }) : "状态已更新。");
+      if (!refreshed) setError("决定已保存，最新队列或详情读取失败，请刷新后继续审核。");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -99,27 +124,33 @@ export default function WorkbenchPanel({ user }) {
     }
   }
 
-  const pending = detail?.refund.status === "pending_review" && detail.refund.ticket_status === "pending" && (!detail.session_id || detail.thread_paused);
+  const reviewable = detail?.refund.status === "pending_review" && detail.refund.ticket_status === "pending" && (!detail.session_id || detail.thread_paused);
+  const refundActionBusy = busy || detailLoading || detailStale || refundQueue.loading;
+  const pending = !refundActionBusy && !refundQueue.updatesAvailable && reviewable;
 
   async function retryResume() {
-    if (busy || !detail) return;
+    if (refundActionBusy || !detail) return;
     setBusy(true);
     setError("");
     try {
       const result = await api(`/api/workbench/refunds/${encodeURIComponent(detail.refund.id)}/resume`, { method: "POST" });
-      await openDetail(detail.refund.id);
+      setDetailStale(true);
+      const refreshed = await openDetail(detail.refund.id);
       setNotice(resumeNotice(result));
+      if (!refreshed) setError("恢复请求已处理，最新详情读取失败，请刷新。");
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
 
   async function retryPreparation() {
-    if (busy || !detail) return;
+    if (refundActionBusy || !detail) return;
     setBusy(true);
     setError("");
     try {
       await api(`/api/workbench/refunds/${encodeURIComponent(detail.refund.id)}/prepare`, { method: "POST" });
-      await openDetail(detail.refund.id);
+      setDetailStale(true);
+      const refreshed = await openDetail(detail.refund.id);
       setNotice("已建立人工审核暂停点。");
+      if (!refreshed) setError("暂停点已建立，最新详情读取失败，请刷新。");
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
 
@@ -166,23 +197,30 @@ export default function WorkbenchPanel({ user }) {
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="after-sales-notice" role="status">{notice}</p>}
       <nav className="ops-tabs" aria-label="客服队列">
-        <button className={queue === "refunds" ? "active" : ""} onClick={() => setQueue("refunds")}>退款申请</button>
-        <button className={queue === "tickets" ? "active" : ""} onClick={() => setQueue("tickets")}>人工工单{ticketQueue.updatesAvailable ? " · 有更新" : ""}</button>
-        <button disabled={busy} onClick={() => loadList().catch((err) => setError(err.message))}>刷新</button>
+        <button disabled={busy} className={queue === "refunds" ? "active" : ""} onClick={() => setQueue("refunds")}>退款申请{refundQueue.updatesAvailable ? " · 有更新" : ""}</button>
+        <button disabled={busy} className={queue === "tickets" ? "active" : ""} onClick={() => setQueue("tickets")}>人工工单{ticketQueue.updatesAvailable ? " · 有更新" : ""}</button>
+        <button disabled={busy || (queue === "refunds" && (refundQueue.loading || detailLoading))} onClick={() => loadList().catch((err) => setError(err.message))}>刷新</button>
       </nav>
       {queue === "refunds" && <>
       <h3>退款申请</h3>
+      <p className="muted">页面可见时自动检查新申请、客户补充材料与审核状态变化。</p>
+      {refundQueue.updatesAvailable && <p className="after-sales-notice" role="status">退款队列有新申请、补充材料或状态变化。更新后继续审核，当前选择与备注保留。 <button type="button" className="text-button" disabled={busy || refundQueue.loading || detailLoading} onClick={loadList}>更新退款队列</button></p>}
+      {refundQueue.updateError && <p className="error" role="alert">检查退款队列更新失败：{refundQueue.updateError}。现有列表与草稿保留，稍后自动重试。</p>}
+      {refundQueue.error && <p className="error" role="alert">{refundQueue.error}</p>}
+      {refundQueue.loading && <p className="muted">正在加载退款队列...</p>}
+      {detailLoading && <p className="muted">正在更新退款详情...</p>}
+      {detailStale && detail && <p className="muted">当前详情尚未更新，请刷新后继续操作。</p>}
       <div className="after-sales-list">
         {refunds.map((refund) => (
           <article className={`after-sales-row ${detail?.refund.id === refund.id ? "active" : ""}`} key={refund.id} data-status={refund.status}>
-            <button className="text-button" onClick={() => openDetail(refund.id)}>
+            <button className="text-button" disabled={busy} onClick={() => openDetail(refund.id)}>
               <strong>{refundStatus[refund.status] || refund.status}</strong>
               <p>{refund.id}</p>
               <span>{refund.username || refund.user_id} · {fmtTime(refund.created_at)} · 订单 {refund.order_id} · {refund.reason}</span>
             </button>
           </article>
         ))}
-        {refunds.length === 0 && <p className="muted">暂无退款申请</p>}
+        {!refundQueue.loading && !refundQueue.error && refunds.length === 0 && <p className="muted">暂无退款申请</p>}
       </div>
 
       {detail && (
@@ -233,21 +271,21 @@ export default function WorkbenchPanel({ user }) {
 
           {detail.customer_updates?.length > 0 && <><h3>客户补充</h3><section className="panel-card">{detail.customer_updates.map((update, index) => <p key={index}>{update.content}</p>)}</section></>}
           {detail.refund.ticket_status === "processing" && <p className="muted">等待客户补充信息。</p>}
-          {detail.session_id && detail.refund.status === "pending_review" && !detail.thread_paused && <button className="text-button" disabled={busy} onClick={retryPreparation}>重试建立人工审核</button>}
+          {detail.session_id && detail.refund.status === "pending_review" && !detail.thread_paused && <button className="text-button" disabled={refundActionBusy} onClick={retryPreparation}>重试建立人工审核</button>}
           {detail.handoff_event && detail.handoff_event.status !== "done" && <>
             <p className="muted" role="status">{resumeNotice({ pending: true, retry_after: detail.handoff_event.retry_after })}</p>
-            <button className="text-button" disabled={busy} onClick={retryResume}>重试会话恢复</button>
+            <button className="text-button" disabled={refundActionBusy} onClick={retryResume}>重试会话恢复</button>
           </>}
 
-          {pending && (
+          {reviewable && (
             <>
               <h3>人工决定</h3>
               <form className="after-sales-form" onSubmit={(event) => { event.preventDefault(); decide("need_info"); }}>
                 <label>备注 / 追问内容<textarea rows={2} maxLength={500} value={note} onChange={(event) => setNote(event.target.value)} /></label>
                 <div className="after-sales-actions">
-                  <button type="button" className="primary" disabled={busy} onClick={() => decide("approve")}>批准</button>
-                  <button type="button" className="text-button" disabled={busy} onClick={() => decide("reject")}>拒绝</button>
-                  <button type="submit" className="text-button" disabled={busy || !note.trim()}>要求补充信息</button>
+                  <button type="button" className="primary" disabled={!pending} onClick={() => decide("approve")}>批准</button>
+                  <button type="button" className="text-button" disabled={!pending} onClick={() => decide("reject")}>拒绝</button>
+                  <button type="submit" className="text-button" disabled={!pending || !note.trim()}>要求补充信息</button>
                 </div>
               </form>
             </>

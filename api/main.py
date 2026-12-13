@@ -83,7 +83,8 @@ from storage.after_sales import (
     has_pending_refund,
     list_orders,
     list_refund_actions,
-    list_refund_reviews,
+    read_refund_queue,
+    refund_queue_revision,
     list_refunds,
     read_refund_updates,
     list_customer_updates,
@@ -901,7 +902,19 @@ async def _session_history(session_id: str, user_id: str, last_n: int | None = N
 @app.get("/api/workbench/refunds")
 def workbench_refunds(operator: dict = Depends(require_role("agent", "admin"))):
     """客服工作台：退款申请列表（仅 agent/admin 可见）。"""
-    return {"refunds": list_refund_reviews()}
+    try:
+        return JSONResponse(read_refund_queue(), headers={"Cache-Control": "no-store"})
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="退款队列暂时无法读取，请稍后重试") from exc
+
+
+@app.get("/api/workbench/refunds/updates")
+def workbench_refund_updates(operator: dict = Depends(require_role("agent", "admin"))):
+    """A small change marker; no queue rows, customer content or graph reads."""
+    try:
+        return JSONResponse({"revision": refund_queue_revision()}, headers={"Cache-Control": "no-store"})
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="退款队列更新暂时无法检查，请稍后重试") from exc
 
 
 @app.get("/api/workbench/tickets")

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/adminData.test.js src/markdown.test.js src/chatDelivery.test.js src/historyPages.test.js src/ticketDelivery.test.js src/recoveryFeedback.test.js src/queueUpdates.test.js src/actionHistory.test.js src/customerTickets.test.js src/refundProgress.test.js"
+    "test": "node --test src/adminData.test.js src/markdown.test.js src/chatDelivery.test.js src/historyPages.test.js src/ticketDelivery.test.js src/recoveryFeedback.test.js src/queueUpdates.test.js src/actionHistory.test.js src/customerTickets.test.js src/refundProgress.test.js src/refundQueue.test.js"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",

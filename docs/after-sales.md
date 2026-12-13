@@ -25,6 +25,12 @@
 
 申请、撤回或补充信息已保存，随后的列表读取失败时，页面仍提示操作成功，并暂停退款写操作，直到主动刷新取得当前状态。首次载入失败、新申请发现也通过「刷新退款列表」恢复；不会在后台重复全量读取。已加载记录的正常后台更新不清空草稿；若其他页面完成处理，保留当前草稿并禁用过期的补充提交。刷新整个页面或离开后不保证草稿保留。
 
+## 客服退款队列更新提示
+
+退款队列可见时每 15 秒检查轻量变更标记；新申请、用户补充材料、审核和撤回都能触发提示，包括旧申请。客服点击「更新退款队列」后刷新列表和选中详情，保留当前申请和备注；再次点开同一申请也不清空备注。已观察到变更时先暂停审核按钮，更新后继续；检查不是原子审批版本校验。
+
+后台检查只读取已有售后审计与审核操作的最大行号摘要，不读取完整列表、材料或 LangGraph；15 秒超时，失败退避到 30/60 秒并保留草稿，隐藏/切换队列/退出取消检查。审核决定已保存、后续读取失败时仍提示保存成功，并暂停过期详情上的写操作，刷新后恢复。原完整列表及详情接口仍未分页；仅恢复事件自身状态变化或绕过业务接口直接改库不由该标记检测。
+
 ## 初始化管理员
 
 公开注册只创建普通用户，不会自动授予管理员权限。部署者先注册账号，再通过有主机或容器管理权限的终端执行：
@@ -48,7 +54,8 @@ docker compose exec app python -m auth.bootstrap_admin <已注册的用户名>
 | `POST /api/refunds` | 申请退款，JSON 字段为 `order_id`、`reason` 和可选的 `application_type`（`no_reason` 或 `quality_issue`）；缺省时转人工 |
 | `POST /api/refunds/{refund_id}/cancel` | 撤回待审核申请 |
 | `POST /api/refunds/{refund_id}/information` | 提交客服要求的补充信息，JSON 字段为 `content` |
-| `GET /api/workbench/refunds` | 客服查看申请列表 |
+| `GET /api/workbench/refunds` | 客服查看申请列表与同一读取快照的 `revision` |
+| `GET /api/workbench/refunds/updates` | agent/admin 检查变更摘要，仅返回 `revision`；无缓存，存储失败 503 |
 | `GET /api/workbench/refunds/{refund_id}` | 客服查看申请详情、交接、补充信息及操作记录 |
 | `POST /api/workbench/refunds/{refund_id}/decision` | 客服提交 `approve`、`reject` 或 `need_info` 决定 |
 | `POST /api/workbench/refunds/{refund_id}/resume` | 客服重试尚未完成的会话恢复 |
