@@ -17,12 +17,16 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 
 默认每题 1 次，可用 `--repeat 1..100`、`--cases <jsonl>`、`--output <json>`。评测会调用真实模型、写入测试账号的独立会话并保留其历史；不会创建用户或自动删除数据。请先确认模型配额，在专门测试环境运行。默认报告为 `evaluation/results/rag-results.json`，该目录不入库。
 
+评测先读取目标服务的知识状态和环境指纹。已知降级、空库、状态结构不完整或缺少指纹时，不发送聊天请求；状态 `unknown` 但已有文档时允许开始，它并不表示 Embedding 已主动探测成功。运行中首次返回知识降级，或聊天接口返回 401 / 403 / 429，停止后续题目；正常的政策拒答不会触发停止。不会自动重试或绕过限流。
+
 旧脚本自动在本机 SQLite 建用户，可能拿本地令牌去访问另一套服务；新版必须显式提供目标服务测试账号的令牌。
 
 ## 看什么
 
 | 结果 | 含义 |
 |---|---|
+| planned_samples / attempted_samples / skipped_samples | 计划题次、实际尝试发送的题次、因阻塞未执行的题次；跳过项有原因及 `elapsed_ms: null` |
+| evaluation_complete / blocked_reason | 是否完整执行并通过结束状态/环境校验，以及固定阻塞原因；不完整评测退出码为 1，即使 failed 为 0 |
 | valid_responses / unavailable_or_invalid | 有效回复和 HTTP 错误、格式不符、合规拦截或知识降级分别计数 |
 | source_match_percent | 本轮已审核保留来源是否符合样例的预期政策，负例应无来源 |
 | action_match_percent | 本轮 answer/refuse/人工协助建议是否符合样例 |
@@ -30,7 +34,7 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 | citation_scope_percent | 回复提及的 POL 编号是否都在本轮保留来源中，来源全文是否出现 |
 | p50_ms / p95_ms | 有效回复的端到端耗时；失败耗时逐条保留，不混入成功分位数 |
 
-没有有效回复时质量比例和分位数为 `null`，不是 100% 通过。每条记录保留会话/trace、HTTP 状态和失败类型；请求/异常详情和令牌不写入报告。任一条失败、环境指纹不完整或运行中变化，退出码为 1。
+`failed`、`failures` 和 `unavailable_or_invalid` 只统计已尝试的题次，跳过项单独统计。没有有效回复时质量比例和分位数为 `null`，不是 100% 通过；部分执行的比例只属于已获得的有效回复，不能当完整基线。每条记录保留会话/trace、HTTP 状态和失败类型；请求/异常详情和令牌不写入报告。任一条失败、跳过、结束状态不可用或环境指纹变化，退出码为 1。
 
 这组指标是词面、动作与来源回归，**不是断言级事实正确率**。正文中的否定、条件遗漏、错误承诺仍需人工核对；只有 1 个样本的 p95 不代表稳定服务指标。报告不排除预热样本，也不计算提供商真实计费。
 
@@ -40,6 +44,7 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 - 合规改写删除引用后，来源也会删除；拦截或人工审批暂停时为空。原消息/回复重试不追加新引用。
 - 开始和结束读取 `/api/knowledge/status` 的语料/配置指纹；语料是服务端实际加载的片段及日期，不是运行评测的机器上的文件。原始 URL、API 密钥和政策正文不随指纹返回。
 - 用同一套问题、相同重复次数和相同实际服务配置保存 baseline/candidate，再运行 `python -m evaluation.compare baseline.json candidate.json`。知识库、模型配置或样本数不同，会拒绝输出可比差值。当前指纹不是跨请求事务快照，也不能识别同一模型别名背后供应商的静默升级。
+- 新报告版本为 `2026.12-rag-reviewed-v3`；不完整报告不能参与比较，也不能与旧 v2 报告直接比较。修复凭据或环境后重新运行整套，不能把分次剩余题目拼成同一轮质量基线。
 
 ## 辅助调用失败
 

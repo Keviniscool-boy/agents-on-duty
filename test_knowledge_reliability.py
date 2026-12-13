@@ -128,7 +128,8 @@ def test_live_evaluator_only_calls_status_and_chat_and_detects_corpus_drift(chan
     def serve(request):
         calls.append((request.method, request.url.path))
         if request.url.path == "/api/knowledge/status":
-            return httpx.Response(200, json={"corpus_fingerprint": "changed" if changed and len(calls) > 1 else "corpus",
+            return httpx.Response(200, json={"status": "ready", "documents": 22,
+                                             "corpus_fingerprint": "changed" if changed and len(calls) > 1 else "corpus",
                                              "configuration_fingerprint": "config"})
         assert request.url.path == "/api/chat"
         payload = json.loads(request.content)

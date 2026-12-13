@@ -58,6 +58,7 @@ def score_response(case, status, data, elapsed_ms, *, error=""):
     action_match = actual_action == case["expected_action"]
     return {
         "id": case["id"], "question": case["question"], "status_code": status,
+        "attempted": True, "skipped": False,
         "session_id": data.get("session_id", ""), "trace_id": data.get("trace_id", ""),
         "valid": bool(valid), "error": error, "answer": answer if isinstance(answer, str) else "",
         "answer_body": answer_body,
@@ -79,17 +80,34 @@ def percentile(values, fraction):
 
 
 def summarize(rows):
-    valid = [r for r in rows if r["valid"]]
+    attempted = [r for r in rows if r.get("attempted", True)]
+    valid = [r for r in attempted if r["valid"]]
     latencies = [r["elapsed_ms"] for r in valid]
     def rate(key):
         return round(100 * sum(r[key] for r in valid) / len(valid), 2) if valid else None
     return {
-        "passed": sum(r["passed"] for r in rows), "failed": sum(not r["passed"] for r in rows),
-        "valid_responses": len(valid), "unavailable_or_invalid": len(rows) - len(valid),
+        "planned_samples": len(rows), "attempted_samples": len(attempted),
+        "skipped_samples": len(rows) - len(attempted),
+        "passed": sum(r["passed"] for r in attempted), "failed": sum(not r["passed"] for r in attempted),
+        "valid_responses": len(valid), "unavailable_or_invalid": len(attempted) - len(valid),
         "source_match_percent": rate("source_match"), "action_match_percent": rate("action_match"),
         "keyword_match_percent": rate("keyword_match"), "citation_scope_percent": rate("citation_scope_valid"),
         "latency_samples": len(latencies), "p50_ms": percentile(latencies, .5), "p95_ms": percentile(latencies, .95),
     }
+
+
+def preflight_block_reason(snapshot):
+    if not all(isinstance(snapshot.get(key), str) and snapshot[key].strip()
+               for key in ("corpus_fingerprint", "configuration_fingerprint")):
+        return "provenance_unavailable"
+    if snapshot.get("status") == "degraded":
+        return "knowledge_degraded"
+    if snapshot.get("status") == "empty":
+        return "knowledge_empty"
+    documents = snapshot.get("documents")
+    if snapshot.get("status") not in ("ready", "unknown") or type(documents) is not int or documents < 0:
+        return "preflight_invalid"
+    return "knowledge_empty" if documents == 0 else ""
 
 
 async def evaluate(client, cases, *, repeat=1):
@@ -101,14 +119,16 @@ async def evaluate(client, cases, *, repeat=1):
         except (httpx.HTTPError, ValueError):
             return {}
     initial = await status_snapshot()
+    blocked = preflight_block_reason(initial)
     rows = []
     for iteration in range(repeat):
         for case in cases:
             started = time.perf_counter()
-            data, status, error = {}, 0, ""
-            if not initial.get("corpus_fingerprint") or not initial.get("configuration_fingerprint"):
-                error = "provenance_unavailable"
+            data, status, error, attempted = {}, 0, "", False
+            if blocked:
+                error = blocked
             else:
+                attempted = True
                 try:
                     response = await client.post("/api/chat", json={
                         "message": case["question"], "session_id": "rag-eval-" + uuid.uuid4().hex,
@@ -121,8 +141,17 @@ async def evaluate(client, cases, *, repeat=1):
                 except ValueError:
                     error = "invalid_json"
             row = score_response(case, status, data, round((time.perf_counter() - started) * 1000, 2), error=error)
+            row.update(attempted=attempted, skipped=not attempted)
+            if not attempted:
+                row["elapsed_ms"] = None
             row["iteration"] = iteration + 1
             rows.append(row)
+            if attempted and isinstance(data, dict) and data.get("knowledge_decision") == "degraded":
+                blocked = "knowledge_degraded"
+                row["stop_reason"] = blocked
+            elif attempted and status in (401, 403, 429):
+                blocked = f"chat_http_{status}"
+                row["stop_reason"] = blocked
     final = await status_snapshot()
     consistent = bool(initial.get("corpus_fingerprint") and initial.get("configuration_fingerprint")) and all(
         initial.get(key) == final.get(key) for key in ("corpus_fingerprint", "configuration_fingerprint")
@@ -144,21 +173,30 @@ async def run(args):
     ) as client:
         rows, initial, final, consistent = await evaluate(client, cases, repeat=args.repeat)
     expanded = [{**case, "iteration": iteration + 1} for iteration in range(args.repeat) for case in cases]
+    blocked_reason = next((row.get("stop_reason") or row["error"] for row in rows
+                           if row.get("stop_reason") or row["skipped"]), "")
+    blocked_reason = blocked_reason or preflight_block_reason(final)
+    if not blocked_reason and not consistent:
+        blocked_reason = "evaluation_environment_changed"
+    complete = bool(rows) and consistent and not blocked_reason
     report = build_report("rag", rows, dataset=dataset_info(args.cases, expanded), corpus={
         "path": "server_loaded_corpus", "sha256": initial.get("corpus_fingerprint", ""),
         "documents": initial.get("documents", 0),
     }, extra={
-        "suite_version": "2026.12-rag-reviewed-v2", "model": initial.get("model", ""),
+        "suite_version": "2026.12-rag-reviewed-v3", "model": initial.get("model", ""),
         "embedding_model": initial.get("embedding_model", ""), "embedding_provider": initial.get("embedding_provider", ""),
         "configuration_fingerprint": initial.get("configuration_fingerprint", ""),
         "server_before": initial, "server_after": final, "environment_consistent": consistent,
+        "evaluation_complete": complete, "blocked_reason": blocked_reason,
+        "failures": [row for row in rows if row["attempted"] and not row["passed"]],
         "summary": summarize(rows),
         "metric_limits": "Lexical/action/source regression only; selected reviewed references, not raw retrieval recall or factual entailment. Latency excludes preflight; no warmup exclusion.",
     })
     path = write_report(report, args.output)
-    print(json.dumps(report["summary"], ensure_ascii=False))
+    print(json.dumps({**report["summary"], "evaluation_complete": complete,
+                      "blocked_reason": blocked_reason}, ensure_ascii=False))
     print(f"report: {path}")
-    return 0 if rows and consistent and all(r["passed"] for r in rows) else 1
+    return 0 if complete and all(r["passed"] for r in rows) else 1
 
 
 def main():
