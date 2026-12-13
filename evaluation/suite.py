@@ -127,6 +127,9 @@ def compare(baseline: dict, candidate: dict) -> dict:
     reasons = [
         key for key in COMPARABLE_KEYS if baseline.get(key) != candidate.get(key)
     ]
+    if "evaluation_complete" in baseline or "evaluation_complete" in candidate:
+        if baseline.get("evaluation_complete") is not True or candidate.get("evaluation_complete") is not True:
+            reasons.append("evaluation_incomplete")
     # New live RAG reports identify the actual server configuration, including
     # endpoint and output/window settings, without exposing its URL or keys.
     if baseline.get("configuration_fingerprint") or candidate.get("configuration_fingerprint"):
