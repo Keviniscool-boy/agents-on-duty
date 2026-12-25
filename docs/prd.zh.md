@@ -1,6 +1,6 @@
 # Agents on Duty 产品范围与验收说明
 
-更新：2026-12-13（Asia/Shanghai）。本说明按已合并至 main 的 PR #34 校准；后续实现进度见 [产品打磨计划](product-hardening-plan.md)，逐项证据见 [持续验收记录](product-fix-validation.md)。
+更新：2026-12-26（Asia/Shanghai）。本说明按已合并至 main 的 PR #42 校准；后续实现进度见 [产品打磨计划](product-hardening-plan.md)，逐项证据见 [持续验收记录](product-fix-validation.md)。
 
 本文替换早期 MVP 说明。旧稿中的“没有工作台、角色、审批和审计”“登出不吊销”等描述已不符合当前实现。历史测试数字只属于对应验收轮次，不代表当前产品能力或生产指标。
 
@@ -110,7 +110,10 @@ MySQL 是启动硬依赖。运行时聊天原文未确认入库则明确失败�
 
 ## 7. 接下来改什么
 
-按 [产品打磨计划](product-hardening-plan.md) 维护顺序：取得真实模型与 embedding 的质量/延迟基线，继续修正接待反馈与运维可操作性，再以数据量、并发和部署要求决定数据库迁移。
+按 [产品打磨计划](product-hardening-plan.md) 维护顺序：先取得知识回答的真实质量基线（阻塞在 Embedding 凭据），再依据部署要求决定是否迁移存储。
+
+- 接入真实订单 / 物流 / 退款系统之前，先确认 [接入边界](real-system-boundary.md) 列出的能力、状态映射、幂等与失败处理，以及需要部署者决定的问题；目前没有选定任何一家接口。
+- 单机还是多实例的决策、影响与迁移顺序见 [部署拓扑](deployment-topology.md)；当前保持单机单实例。
 
 尚无真实订单/物流/支付接入、多租户、自动派单、完整离线通知或经验证的生产 SLA。当前不把增加功能数量作为完成标准。
 
@@ -120,4 +123,5 @@ MySQL 是启动硬依赖。运行时聊天原文未确认入库则明确失败�
 - [企业文档目录](enterprise/README.md)：架构、API、权限、部署、测试、用户手册。
 - [备份恢复](backup-recovery.md)：单机停写备份与空目标恢复约束。
 - [知识问答评测](knowledge-evaluation.md)：固定样例、来源检查、语料指纹和有效基线条件。
+- [真实业务系统接入边界](real-system-boundary.md) 与 [部署拓扑](deployment-topology.md)：接入真实系统前的设计约定，以及单机 / 多实例的决策依据。
 - [产品打磨计划](product-hardening-plan.md) 与 [持续验收记录](product-fix-validation.md)：当前进度和可复核证据。
