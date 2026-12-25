@@ -188,13 +188,15 @@ async def run(args):
         "configuration_fingerprint": initial.get("configuration_fingerprint", ""),
         "server_before": initial, "server_after": final, "environment_consistent": consistent,
         "evaluation_complete": complete, "blocked_reason": blocked_reason,
+        "knowledge_error": initial.get("error") or final.get("error") or None,
         "failures": [row for row in rows if row["attempted"] and not row["passed"]],
         "summary": summarize(rows),
         "metric_limits": "Lexical/action/source regression only; selected reviewed references, not raw retrieval recall or factual entailment. Latency excludes preflight; no warmup exclusion.",
     })
     path = write_report(report, args.output)
     print(json.dumps({**report["summary"], "evaluation_complete": complete,
-                      "blocked_reason": blocked_reason}, ensure_ascii=False))
+                      "blocked_reason": blocked_reason,
+                      "knowledge_error": report["knowledge_error"]}, ensure_ascii=False))
     print(f"report: {path}")
     return 0 if complete and all(r["passed"] for r in rows) else 1
 

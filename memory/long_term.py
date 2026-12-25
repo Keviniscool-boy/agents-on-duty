@@ -22,6 +22,29 @@ class EmbeddingUnavailable(Exception):
     """向量服务无法处理本次请求时抛出。"""
 
 
+# langchain-community 把 DashScope 的 400/401 响应转成普通 ValueError，
+# 状态码和错误码只留在消息文本里。
+_PROVIDER_MESSAGE = re.compile(r"status_code:\s*(\d+)\s*code:\s*([A-Za-z0-9_.-]{1,64})")
+
+
+def provider_error_details(exc: Exception) -> dict:
+    """归纳一次 embedding 失败：异常类型、HTTP 状态和服务商错误码。
+
+    只保留类型名、整数状态和短错误码；异常原文可能回显请求细节，不保留。
+    """
+    status = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    if not isinstance(status, int):
+        match = _PROVIDER_MESSAGE.search(str(exc))
+        if match:
+            status, code = int(match.group(1)), match.group(2)
+    return {
+        "type": type(exc).__name__,
+        "http_status": status if isinstance(status, int) else None,
+        "code": code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code) else None,
+    }
+
+
 class _LazyEmbeddings:
     """延迟构造真实 embedding 客户端。
 
@@ -89,6 +112,7 @@ class LongTermMemory:
         self.documents = []
         self.index = None
         self.embedding_available = None
+        self.embedding_error: dict | None = None
         self.index_build_failed = False
         self._init_index()
 
@@ -135,9 +159,16 @@ class LongTermMemory:
             vector = await self.embeddings.aembed_query(text)
         except Exception as exc:
             self.embedding_available = False
-            logger.warning("Embedding request failed (%s)", type(exc).__name__)
+            self.embedding_error = provider_error_details(exc)
+            logger.warning(
+                "Embedding request failed (%s, http_status=%s, code=%s)",
+                self.embedding_error["type"],
+                self.embedding_error["http_status"],
+                self.embedding_error["code"],
+            )
             raise EmbeddingUnavailable("Embedding service unavailable") from exc
         self.embedding_available = True
+        self.embedding_error = None
         return vector
 
     def knowledge_status(self) -> str:

@@ -87,10 +87,13 @@ class KnowledgeService:
             payload, ensure_ascii=False, sort_keys=True, default=str,
         ).encode("utf-8")).hexdigest()
         if hasattr(self.memory, "knowledge_status"):
+            # When degraded, say why: exception type, HTTP status and provider code only.
+            error = getattr(self.memory, "embedding_error", None)
             return {
                 "status": self.memory.knowledge_status(),
                 "documents": len(documents),
                 "corpus_fingerprint": fingerprint,
+                **({"error": dict(error)} if error else {}),
             }
         return {"status": "unknown", "documents": len(documents), "corpus_fingerprint": fingerprint}
 

@@ -240,3 +240,5 @@ GET `/health`（无鉴权）→ `{"status":"healthy|degraded|unknown","version":
 `GET /api/knowledge/status` 仍要求登录，除 `status/documents` 外返回 `corpus_fingerprint`、`configuration_fingerprint` 及模型/embedding 别名。语料指纹来自服务端实际已加载的片段、来源、元数据与生效日期；配置指纹包含模型、兼容基础地址、embedding 身份及输入/输出窗口配置。API 密钥不参与指纹，不返回基础地址或政策正文。
 
 指纹用于拒绝不一致的对比，不是向量索引就绪证明或跨请求冻结快照；`unknown` 仍表示 embedding 尚未探测。评测前后读取指纹，变化时本批结果无效。
+
+`status` 为 `degraded` 时另带 `error`：最近一次 Embedding 失败的 `{type, http_status, code}`，例如 `{"type": "ValueError", "http_status": 401, "code": "InvalidApiKey"}`。只有异常类型、整数状态和短错误码，不含密钥、服务地址或异常原文；之后的请求成功后该字段消失。`error` 不参与配置指纹。

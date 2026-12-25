@@ -13,6 +13,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from agents.knowledge_rag import KnowledgeRAGAgent
+from knowledge.service import KnowledgeService
 from memory.long_term import EmbeddingUnavailable, LongTermMemory
 
 
@@ -236,3 +237,43 @@ def test_lifespan_starts_when_embedding_index_build_fails(monkeypatch):
 
     asyncio.run(scenario())
     memory.load_knowledge_base.assert_awaited_once()
+
+
+def test_embedding_failure_is_classified_without_provider_message(ltm, caplog):
+    """降级原因只保留类型、HTTP 状态和错误码，不保留可能回显请求细节的异常原文。"""
+    private = "sk-private-key-never-logged"
+    _wire(ltm, [ValueError(f"status_code: 401 \n code: InvalidApiKey \n message: rejected {private}")])
+    with caplog.at_level("WARNING", logger="memory.long_term"):
+        with pytest.raises(EmbeddingUnavailable):
+            asyncio.run(ltm.embed_text("问题"))
+    expected = {"type": "ValueError", "http_status": 401, "code": "InvalidApiKey"}
+    assert ltm.embedding_error == expected
+    status = KnowledgeService(ltm).status()
+    assert status["status"] == "degraded" and status["error"] == expected
+    assert private not in json.dumps(status) + caplog.text
+    assert "http_status=401" in caplog.text
+
+
+def test_failure_without_http_status_reports_empty_status_and_code(ltm):
+    _wire(ltm, [RuntimeError("connection reset for sk-private-key-never-logged")])
+    with pytest.raises(EmbeddingUnavailable):
+        asyncio.run(ltm.embed_text("问题"))
+    assert ltm.embedding_error == {"type": "RuntimeError", "http_status": None, "code": None}
+    assert "sk-private-key" not in json.dumps(KnowledgeService(ltm).status())
+
+
+def test_message_without_provider_format_is_not_parsed(ltm):
+    _wire(ltm, [ValueError("rejected sk-private-key-never-logged at https://provider.invalid")])
+    with pytest.raises(EmbeddingUnavailable):
+        asyncio.run(ltm.embed_text("问题"))
+    assert ltm.embedding_error == {"type": "ValueError", "http_status": None, "code": None}
+
+
+def test_successful_request_clears_the_previous_failure(ltm):
+    _wire(ltm, [RuntimeError("timeout"), True])
+    with pytest.raises(EmbeddingUnavailable):
+        asyncio.run(ltm.embed_text("问题"))
+    assert ltm.embedding_error == {"type": "RuntimeError", "http_status": None, "code": None}
+    asyncio.run(ltm.embed_text("问题"))
+    assert ltm.embedding_error is None
+    assert "error" not in KnowledgeService(ltm).status()

@@ -55,6 +55,8 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 
 评测先读取目标服务的知识状态和环境指纹。已知降级、空库、状态结构不完整或缺少指纹时，不发送聊天请求；状态 `unknown` 但已有文档时允许开始，它并不表示 Embedding 已主动探测成功。运行中首次返回知识降级，或聊天接口返回 401 / 403 / 429，停止后续题目；正常的政策拒答不会触发停止。不会自动重试或绕过限流。
 
+状态为 `degraded` 时，`/api/knowledge/status` 带 `error`：最近一次 Embedding 失败的异常类型、`http_status` 和服务商错误码（例如 401 与 `InvalidApiKey`），应用日志记录同样的三项。其中不含密钥、服务地址或异常原文；之后的请求成功后该字段消失。
+
 旧脚本自动在本机 SQLite 建用户，可能拿本地令牌去访问另一套服务；新版必须显式提供目标服务测试账号的令牌。
 
 ## 取得基线的顺序
@@ -70,6 +72,7 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 |---|---|
 | planned_samples / attempted_samples / skipped_samples | 计划题次、实际尝试发送的题次、因阻塞未执行的题次；跳过项有原因及 `elapsed_ms: null` |
 | evaluation_complete / blocked_reason | 是否完整执行并通过结束状态/环境校验，以及固定阻塞原因；不完整评测退出码为 1，即使 failed 为 0 |
+| knowledge_error | 因知识降级被阻塞时，状态接口返回的最近一次 Embedding 失败原因（类型 / HTTP 状态 / 错误码）；没有降级时为 null |
 | valid_responses / unavailable_or_invalid | 有效回复和 HTTP 错误、格式不符、合规拦截或知识降级分别计数 |
 | source_match_percent | 本轮已审核保留来源是否符合样例的预期政策，负例应无来源 |
 | action_match_percent | 本轮 answer/refuse/人工协助建议是否符合样例 |

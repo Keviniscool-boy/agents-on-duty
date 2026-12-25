@@ -21,6 +21,8 @@ python evaluation/reception_stack.py stop
 
 若使用自行安装的浏览器，可设置 `RECEPTION_BROWSER_PATH` 为其可执行文件路径。CI 在 `evaluation/browser` 中执行 `npx playwright install --with-deps chromium`。
 
+在 Windows 的 Git Bash 里执行上面的 `docker cp` / `docker exec` 之前，先设置 `MSYS_NO_PATHCONV=1`。否则 Git Bash 会把 `/tmp/reception_fixture.py` 和 `PYTHONPATH=/app` 转换成宿主机路径，容器内报 `can't open file`，随后的服务验收因为找不到预置的退款申请而 404。PowerShell 和 Linux 没有这个问题。
+
 服务端验收会强制删除并重建 **`aod-reception-live` 测试容器两次**，保留其测试卷。运行前检查容器标签、网络及数据挂载；显式参数表示同意这项隔离故障演练。
 
 测试使用 `aod-reception-*` 命名、`aod.acceptance=reception` 标签，以及 `aod-reception-check` 网络。页面端口为 `127.0.0.1:19080`，API 为 `127.0.0.1:19000`。脚本不读取 `.env`，不操作日常 Compose 数据。端口或资源名被占用时，先检查归属；不要删除其他资源来腾空间。

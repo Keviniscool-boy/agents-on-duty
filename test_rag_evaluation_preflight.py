@@ -115,6 +115,30 @@ def test_cli_writes_a_blocked_report_and_returns_failure_without_leaking_token(t
     assert "private-test-token" not in report_file.read_text(encoding="utf-8") + capsys.readouterr().out
 
 
+def test_blocked_run_reports_why_the_knowledge_base_is_degraded(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from evaluation import run_rag_eval
+
+    error = {"type": "ValueError", "http_status": 401, "code": "InvalidApiKey"}
+    case_file = tmp_path / "cases.jsonl"
+    case_file.write_text(json.dumps(CASE), encoding="utf-8")
+    report_file = tmp_path / "blocked.json"
+
+    def serve(request):
+        return httpx.Response(200, json={**STATUS, "status": "degraded", "error": error})
+
+    client = httpx.AsyncClient(base_url="http://fixture", transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(run_rag_eval.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setenv("EVALUATION_BEARER_TOKEN", "private-test-token")
+    args = SimpleNamespace(api_url="http://fixture", cases=case_file, repeat=1, output=report_file)
+    assert asyncio.run(run_rag_eval.run(args)) == 1
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    assert report["blocked_reason"] == "knowledge_degraded"
+    assert report["knowledge_error"] == error
+    summary = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert summary["blocked_reason"] == "knowledge_degraded" and summary["knowledge_error"] == error
+
+
 @pytest.mark.parametrize("status_code", [401, 403, 429])
 def test_chat_auth_or_rate_limit_stops_remaining_requests(status_code):
     chats = []
