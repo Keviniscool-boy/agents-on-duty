@@ -16,7 +16,8 @@
 
 | 检查 | 结果 |
 |---|---|
-| 部署配置的 DashScope key 与 `EMBEDDING_MODEL` | HTTP 401 `InvalidApiKey`；2026-12-13 与 12-25 两次结果相同 |
+| 部署配置的 DashScope key 与 `EMBEDDING_MODEL` | HTTP 401 `InvalidApiKey`；2026-12-13 与 12-25 两次结果相同（12-25 为宿主机预检） |
+| 同一配置在本机容器内读取（2026-12-26） | `SSLError`，`http_status` 为空：本机 Docker Desktop 配置的本地代理没有运行，请求未到达 DashScope，不是凭据读数 |
 | 该 key 的格式 | 与 DashScope 常见的 `sk-` 加 32 位十六进制不符，可能是其他服务的 key |
 | DashScope 国际站端点 | 本机 DNS 无法解析，无法判断是否地域不匹配 |
 | 备用路径：聊天模型所在的 OpenAI 兼容服务 | `/models` 共 18 个模型，没有 embedding 模型 |
@@ -39,7 +40,13 @@
 
    只有 `"ok": true` 且带 `dimensions` 才继续；`http_status` / `provider_code`（如 401 / `InvalidApiKey`）、`credential_missing` 或超时都表示凭据仍不可用。更换过 embedding 模型或提供商后，服务启动时会检测到身份变化并重建索引；没有重建时删除 `vector_store/` 再启动。
 
-   预检在宿主机上运行并沿用本机代理设置。本机配置了系统代理时，请求可能超时或返回 502，可设置 `NO_PROXY` 排除 embedding 服务地址后重试；容器内的服务不继承宿主机的系统代理，两者的网络路径可能不同。
+   预检在宿主机上运行并沿用本机代理设置。本机配置了系统代理时，请求可能超时或返回 502，可设置 `NO_PROXY` 排除 embedding 服务地址后重试。容器内的服务走 Docker Desktop 自己的代理设置，不读取宿主机的系统代理开关，两者的网络路径可能不同，宿主机预检通过不代表容器能连上服务商。两者不一致时，在仓库根目录用应用镜像在容器网络里再跑一次（`evaluation/` 不随镜像发布，需挂载）：
+
+   ```bash
+   docker run --rm --env-file .env -v "$PWD/evaluation:/app/evaluation:ro" <应用镜像> python -m evaluation.check_knowledge_env
+   ```
+
+   2026-12-26 在本机实测：宿主机预检读到服务商的 401；容器内读到 `SSLError`，原因是本机 Docker Desktop 配置的本地代理没有运行，容器内的明文请求返回 500、TLS 握手被切断。这类读数说明请求没有离开本机，与凭据无关。
 2. 启动服务，确认模型支持 Chat Completions 和当前参数，`GET /api/knowledge/status` 的 `status` 为 `ready` 或 `unknown`、`documents` 大于 0（当前政策为 22 个片段）。
 3. 使用专门的测试账号登录，取登录接口返回的短期 `access_token`，放入当前进程环境变量；不要写进仓库、报告或截图。
 4. 在仓库根执行（PowerShell）：
@@ -56,6 +63,8 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 评测先读取目标服务的知识状态和环境指纹。已知降级、空库、状态结构不完整或缺少指纹时，不发送聊天请求；状态 `unknown` 但已有文档时允许开始，它并不表示 Embedding 已主动探测成功。运行中首次返回知识降级，或聊天接口返回 401 / 403 / 429，停止后续题目；正常的政策拒答不会触发停止。不会自动重试或绕过限流。
 
 状态为 `degraded` 时，`/api/knowledge/status` 带 `error`：最近一次 Embedding 失败的异常类型、`http_status` 和服务商错误码（例如 401 与 `InvalidApiKey`），应用日志记录同样的三项。其中不含密钥、服务地址或异常原文；之后的请求成功后该字段消失。
+
+判读 `error`：带有 `http_status`（如 401、403）说明请求已到达服务商，应检查密钥、模型名或权限；`http_status` 为空且类型为 `SSLError`、`APIConnectionError`、`APITimeoutError` 等，说明请求没有到达服务商，应在服务所在的网络里检查出口（代理、DNS、连通性），换密钥没有用。
 
 旧脚本自动在本机 SQLite 建用户，可能拿本地令牌去访问另一套服务；新版必须显式提供目标服务测试账号的令牌。
 

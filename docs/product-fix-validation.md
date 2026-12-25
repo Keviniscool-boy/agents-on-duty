@@ -888,12 +888,13 @@
 ### 验证证据
 
 - 新增 5 项回归：`test_embedding_degradation.py` 4 项，覆盖封装格式的 401 被还原、无状态码的失败、非封装格式的消息不被解析、成功后清空，并断言状态输出与日志中不出现测试用的密钥字样；`test_rag_evaluation_preflight.py` 1 项，验证被阻塞的评测在报告和输出中带出 `knowledge_error`。知识/评测相关回归合计 101 项通过。
-- 真实运行的服务：在隔离接待栈中（embedding 地址刻意不可达）用测试账号读取 `/api/knowledge/status`，返回 `status: degraded` 与 `error: {type: SSLError, http_status: null, code: null}`，即应用实际遇到的失败类型。
-- 本机 `.env` 下的预检命令仍返回 `http_status: 401`、`provider_code: InvalidApiKey`，退出码 1。
+- 真实运行的服务：在隔离接待栈中（embedding 地址刻意不可达）用测试账号读取 `/api/knowledge/status`，返回 `status: degraded` 与 `error: {type: SSLError, http_status: null, code: null}`。当时把它记为“embedding 地址不可达”的表现，这个归因不对：`OpenAIEmbeddings` 默认先做客户端分词，首次调用要从外网下载分词文件，本机容器当时没有外网，请求在访问 embedding 地址之前就失败了。处理见第三十三项。
+- 本机 `.env` 下的预检命令在宿主机执行，仍返回 `http_status: 401`、`provider_code: InvalidApiKey`，退出码 1。
+- 同日补充实测：隔离栈（一次性 MySQL 与应用容器，应用镜像由本分支构建，传入本机 `.env` 的 DashScope 配置，密钥不输出）中 `/health` 返回 200 且知识库 degraded，注册 201，`/api/knowledge/status` 返回 `error: {type: SSLError, http_status: null, code: null}`。把预检命令放进同一镜像的容器网络执行，读数相同，退出码 1。
 
 ### 验证边界
 
-- 真实 DashScope 401 在服务内产生的 `error` 字段没有直接读取：日常 Compose 未启动，该路径由单元测试和预检命令覆盖。
+- 真实 DashScope 401 在服务内产生的 `error` 字段仍未直接读取，该路径由单元测试和预检命令覆盖；日常 Compose 未启动。本机容器内读到的是 `SSLError`，原因已核实：Docker Desktop 配置为经本地代理出网，而该代理当时没有运行（宿主机连接该端口被拒绝），容器内明文请求返回 500、TLS 握手被切断、IPv6 不可达，对百度、阿里云等地址结果相同。请求没有到达 DashScope，与密钥无关；宿主机不经过这条路径，所以读到服务商的 401。代理可用后应在容器内复核一次。
 - `error` 只说明最近一次 Embedding 调用为何失败；建库因政策文件解析失败而降级时没有该字段。
 - 本项不改变知识问答的可用性，凭据无效时仍然降级。
 
