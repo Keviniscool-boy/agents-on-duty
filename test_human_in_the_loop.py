@@ -983,14 +983,18 @@ def test_expired_leases_cannot_release_or_complete_new_claim(isolated_db):
     )
     svc.record_refund_decision(refund["id"], "approve", "", "operator")
     first = svc.claim_handoff(refund["id"])
+    expired = "2000-01-01T00:00:00+00:00"
     with sqlite3.connect(isolated_db) as db:
         db.execute(
-            "UPDATE handoff_outbox SET claimed_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
-            (first["id"],),
+            "UPDATE handoff_outbox SET claimed_at = ? WHERE id = ?",
+            (expired, first["id"]),
         )
     second = svc.claim_handoff(refund["id"])
-    assert second["claimed_at"] != first["claimed_at"]
-    assert not svc.finish_handoff(first["id"], first["claimed_at"], "old")
+    # The lease token is the claim timestamp, and two claims inside one clock tick
+    # (Windows) get the same value, so compare against the expired lease, not the
+    # first claim.
+    assert second["claimed_at"] != expired
+    assert not svc.finish_handoff(first["id"], expired, "old")
     assert svc.finish_handoff(second["id"], second["claimed_at"], "new")
 
 
