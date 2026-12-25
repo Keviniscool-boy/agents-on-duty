@@ -190,7 +190,7 @@ A real bug we hit: every API goes through <code>ainvoke</code>/<code>astream</co
 <details>
 <summary><b>Where are demo orders stored?</b></summary>
 <br>
-Demo orders and refund requests are stored in SQLite. A real integration should treat the external order system as the source of truth.
+Demo orders and refund requests are stored in SQLite. A real integration should treat the external order system as the source of truth. The capabilities, state mappings, idempotency and failure-handling rules it needs are listed in the [real-system integration boundary](docs/real-system-boundary.md) (Chinese); no provider has been chosen yet.
 </details>
 
 <details>

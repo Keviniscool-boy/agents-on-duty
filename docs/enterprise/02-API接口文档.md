@@ -161,6 +161,19 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 确定性转人工：聊天中发送"转人工 / 人工客服 / 找人工 / 转接人工"等表达 → 系统直接建单
 （不经模型），答复含工单号与当前状态；同会话重试返回原单（幂等）。
 
+### 同页人工接续与用户侧进度（PR #38–#41）
+
+转人工后用户留在原聊天页：显示工单号与等待 / 接待 / 结束状态，可直接留言并接收客服回复；「我的工单」入口保留。已解决工单只读，并提示在新会话转人工。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/sessions/{session_id}/handoff` | 登录（会话归属人） | 返回 `{ticket}`，即本人该会话的人工服务状态；会话不属于当前用户时 403；状态存储不可用 503。响应 `Cache-Control: no-store` |
+| GET | `/api/tickets/updates?ticket_id=…&ticket_id=…` | 登录 | 1-100 个工单编号，只返回当前用户自己的工单：状态、负责人和最新客服回复预览；未知与他人编号不返回，不接受客户端指定用户；数量不符 422，编号无效 400，存储不可用 503 |
+| GET | `/api/refunds/updates?refund_id=…&refund_id=…` | 登录 | 1-100 个申请编号（单个 1-128 字），只返回本人申请的审核状态、客服追问与会话恢复状态；未知与他人编号不返回；编号无效 400，数量不符 422，存储不可用 503 |
+
+- 人工服务进行中，后端拒绝该会话新的 AI 轮次并返回 409；已保存的原轮次仍可重放。
+- 页面可见时每 15 秒按已加载编号分批同步，整轮期限 15 秒；失败保留原内容并退避到 30 / 60 秒，隐藏或离开时取消。新工单、新申请的发现仍需主动刷新；没有离线通知和未读计数。
+
 ## 5. 知识服务
 
 | 方法 | 路径 | 鉴权 | 说明 |
@@ -185,9 +198,14 @@ Base URL：`http://<host>:8000` · 所有业务接口要求登录（见 §0） �
 | POST | `/api/workbench/refunds/{id}/decision` | `approve / reject / need_info`（need_info 必填 note）→ 触发图恢复 |
 | POST | `/api/workbench/refunds/{id}/resume` | 手动重试恢复（租约过期/失败后） |
 | POST | `/api/workbench/refunds/{id}/prepare` | 重建"建单后、暂停前"崩溃检查点的人工审核暂停 |
+| GET | `/api/workbench/refunds/page` | 退款队列游标分页（PR #41）：默认 30 条、上限 100 条；`status` 筛选，`query` 按完整退款号 / 订单号 / 用户 ID 精确搜索，`before` 为游标。游标绑定筛选条件；列表与变更摘要来自同一读取快照，带 `revision` |
+| GET | `/api/workbench/refunds/updates` | 只返回队列变更摘要 `revision`（PR #40），不读取队列行；`Cache-Control: no-store`，存储失败 503 |
+| GET | `/api/workbench/refunds/{id}/context/page` | 按页读取该申请关联的原始会话（PR #41）：先核对关联会话归属，默认 20 条、最多 100 条；关联会话无效 409，游标无效 400 |
+| GET | `/api/workbench/tickets/{id}/context/page` | 同上，读取人工工单关联的原始会话（PR #41） |
 
 - 详情的 `handoff_event.retry_after` 为恢复事件或会话保护的剩余秒数，取二者较大值；已完成事件为 0，不暴露内部租约 token。
 - decision 返回 `resumed`、`resume_pending`、`resume_retry_after`；resume 返回 `resumed`、`pending`，租约忙碌时另带 `retry_after`。审批保存与会话恢复是两个结果，pending 不表示审批失败；没有待恢复事件时也不能将 `resumed=false,pending=false` 解读为恢复成功。
+- 新版 decision 携带 `expected_revision`（取自申请详情的 `review_revision`）：其他客服已审核、客户补充材料或撤回时返回 409，不产生第二条决定。不带版本的旧请求继续兼容原状态检查。
 
 ## 8. 管理端（admin）
 
