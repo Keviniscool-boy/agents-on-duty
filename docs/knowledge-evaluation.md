@@ -26,7 +26,7 @@
 需要的凭据，二选一（写入部署环境，`.env` 不入库）：
 
 1. **有效的阿里云百炼（DashScope）API key**，且账号能调用 `EMBEDDING_MODEL` 指定的模型。沿用 `DASHSCOPE_API_KEY` 即可，代码无需改动。
-2. **一个同时提供聊天模型和 `/embeddings` 的 OpenAI 兼容服务**：留空 `DASHSCOPE_API_KEY`，把 `EMBEDDING_MODEL` 改成该服务的 embedding 模型名。当前聊天服务不提供 embedding，这条路需要更换或新增服务。
+2. **一个同时提供聊天模型和 `/embeddings` 的 OpenAI 兼容服务**：留空 `DASHSCOPE_API_KEY`，把 `EMBEDDING_MODEL` 改成该服务的 embedding 模型名。当前聊天服务不提供 embedding，这条路需要更换或新增服务。应用以原文调用 `/embeddings`，服务商不必支持 token 数组，应用也不需要另外联网下载分词文件。
 
 当前代码假定聊天与 embedding 共用 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。若两者来自不同服务，需要先增加独立的 embedding 地址与密钥配置，才能走第 2 条路。
 

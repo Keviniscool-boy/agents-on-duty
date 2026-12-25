@@ -921,3 +921,29 @@
 - 租约令牌使用时间戳在真实运行中不会碰撞：重新认领至少发生在 5 分钟租约之后，测试里是因为直接改库模拟过期才会撞上。本轮没有改用随机令牌。
 - 本地并发数字来自本机合成负载，只说明同一验收在这台机器上通过，不是生产容量或 SLA，也不与 CI runner 的数字比较。
 - 本轮没有启动日常 Compose，也没有用真实模型做新用户流程验收：模型配置为不可达地址，不消耗供应商额度。真实模型下的完整流程仍未验收。
+
+## 差异改进第三十三项：OpenAI 兼容 Embedding 路径不再依赖分词文件下载
+
+日期：2026-12-26（Asia/Shanghai）。分支：同第二十八项。
+
+### 问题与修改
+
+- 更正第三十一项的归因时定位到一处隐藏依赖：`OpenAIEmbeddings` 默认先用 tiktoken 做客户端分词，首次调用要从外网下载分词文件，然后才请求 `/embeddings`，发出去的还是 token 数组。容器出网受限时，请求在访问所配置的 embedding 服务之前就失败，读数是 `SSLError`，与服务地址不通无法区分；`_build_embeddings` 说明里“任何提供 `/embeddings` 的服务都可用”因此并不成立。
+- `memory/long_term.py` 的 OpenAI 兼容分支增加 `check_embedding_ctx_length=False`，即 langchain-openai 对非 OpenAI 服务给出的配置：直接发送原文，不做客户端分词，也不再下载分词文件。DashScope 原生分支不使用 tiktoken，代码没有改动；检索、重排和提示词没有改动。
+- 代价：客户端不再按 token 长度切分超长输入，超出服务商上限时由服务商拒绝，`error` 中带出 `http_status`。当前 22 个政策片段未遇到该情况。
+
+### 验证证据
+
+- 新增 2 项回归（`test_embedding_provider.py`）：让分词编码的获取一律失败后，应用构造的客户端仍以原文完成同步与异步请求。临时去掉该配置重跑，两项均以 `ConnectionError` 失败。
+- 新旧镜像对比：同一探测脚本在容器回环地址启动一个 `/v1/embeddings` 替身服务，再用应用自己的 `LongTermMemory.embed_text` 请求。运行时确认容器没有外网（分词文件所在主机返回 500）。
+  - 修改前镜像（第三十二项接待验收所用的 `aod-reception-app:check`）：三种场景都是 `SSLError`、`embedding_available=False`，替身收到 0 个请求。
+  - 修改后镜像（由当前工作区构建）：地址可达时 `embedding_available=True` 并取得向量，替身收到 1 个请求，`input` 为字符串列表；替身返回 400 时读数为 `{type: BadRequestError, http_status: 400, code: null}`；地址不可达时读数为 `APIConnectionError`。
+- 完整后端套件在一次性 MySQL 8 容器上运行（连接配置与第三十二项相同，Windows / Python 3.12.13）：**573 项全部通过**，即第三十二项的 571 项加本项新增的 2 项，无跳过、无失败、无错误，退出码 0。结束后测试容器已删除。
+- 本机 `.env` 的 DashScope 配置走原生分支，该分支代码未改动，第三十一项记录的宿主机预检读数（401 / `InvalidApiKey`）仍然适用。
+
+### 验证边界
+
+- 实测只覆盖替身服务、服务商拒绝（400）和地址不可达三种情况，没有用真实的 OpenAI 兼容 embedding 服务验证向量质量与检索效果；该路径目前仍没有可用的 embedding 服务，知识质量基线也没有取得。
+- 没有设置 `encoding_format`。langchain-openai 建议对非 OpenAI 服务可选设为 `float` 以避免 base64 问题，是否需要取决于所选服务，接入真实服务时再确认。
+- 本项之后没有重跑接待验收与远程 CI。接待栈的配置（地址不可达）下降级结论已由上述探测在新镜像上直接验证，验收脚本不断言失败类型；远程结果以随后的 PR 为准。
+- 本机容器的对外网络依赖 Docker Desktop 配置的本地代理，当前没有运行。这只影响本机实测，不是代码问题；日常 Compose 栈的应用容器走同一出口，推断在代理恢复前同样连不上外部模型，未单独验证。

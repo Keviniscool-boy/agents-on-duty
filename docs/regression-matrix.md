@@ -69,6 +69,7 @@
 | 知识改写或重排超时、异常 | 替身模型 + 真实图 | `test_knowledge_reliability.py::test_optional_stage_falls_back_without_losing_original_query_or_candidates`、`test_knowledge_reliability.py::test_both_auxiliary_failures_still_generate_once_from_actual_search_results` |
 | 知识降级时评测仍发送聊天请求 | 评测器回归（模拟状态与聊天接口） | `test_rag_evaluation_preflight.py::test_known_degraded_knowledge_skips_all_planned_chat_requests`、`test_rag_evaluation_preflight.py::test_blocked_run_reports_why_the_knowledge_base_is_degraded` |
 | 降级原因泄露密钥、地址或异常原文 | 日志与输出断言 | `test_embedding_degradation.py::test_embedding_failure_is_classified_without_provider_message`、`test_knowledge_env_check.py::test_cli_failure_exits_one_and_output_hides_key_and_endpoint` |
+| OpenAI 兼容 Embedding 依赖外网分词文件、失败读数误导 | 构造回归（分词编码取不到时仍以原文请求，同步与异步） | `test_embedding_provider.py::test_openai_compatible_client_sends_text_without_tokenizer`、`test_embedding_provider.py::test_openai_compatible_query_path_needs_no_tokenizer` |
 | 同步存储调用阻塞事件循环 | 真实锁等待与并发回归 | `test_async_storage.py::test_short_term_mysql_does_not_block_other_coroutines`、`test_auth_audit_async.py::test_health_responds_while_auth_store_is_waiting` |
 | 一条 SQL 等待拖住其他会话 | 真实 MySQL 回归（锁等待、满池） | `test_mysql_pool.py::test_waiting_sql_does_not_hold_up_another_session`、`test_mysql_pool.py::test_full_pool_rejects_within_wait_budget_and_recovers` |
 | 依赖已接通但不回应 | 真实 socket 超时回归 | `test_storage_timeouts.py::test_silent_dependency_returns_to_fallback_within_deadline` |

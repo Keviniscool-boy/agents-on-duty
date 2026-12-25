@@ -1,5 +1,6 @@
 """Embedding 提供商选择与索引身份校验的测试（不发起任何真实 API 调用）。"""
 
+import asyncio
 import json
 import sys
 import uuid
@@ -9,6 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import faiss
+import tiktoken
 
 import memory.long_term as long_term_module
 from memory.long_term import LongTermMemory
@@ -35,6 +37,59 @@ def test_provider_selection_falls_back_to_openai_compatible(monkeypatch):
     # 惰性包装：真实客户端在首次调用时才构造。
     inner = embeddings._factory()
     assert type(inner).__name__ == "OpenAIEmbeddings"
+
+
+class _RecordingEmbeddingsClient:
+    """记录请求正文的替身客户端：每个输入返回同一个固定向量。"""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        return {"data": [{"embedding": [0.25, 0.5]} for _ in kwargs["input"]]}
+
+
+class _RecordingAsyncEmbeddingsClient(_RecordingEmbeddingsClient):
+    async def create(self, **kwargs):
+        return super().create(**kwargs)
+
+
+def _block_tokenizer(monkeypatch):
+    """让分词编码的获取一律失败，模拟分词文件下载不到。"""
+
+    def blocked(*args, **kwargs):
+        raise ConnectionError("tokenizer unavailable")
+
+    monkeypatch.setattr(tiktoken, "encoding_for_model", blocked)
+    monkeypatch.setattr(tiktoken, "get_encoding", blocked)
+
+
+def _openai_compatible(monkeypatch):
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    return long_term_module._build_embeddings()[0]
+
+
+def test_openai_compatible_client_sends_text_without_tokenizer(monkeypatch):
+    """OpenAI 兼容路径发送原文：分词文件下载不到也能请求，且不发许多服务不支持的 token 数组。"""
+    inner = _openai_compatible(monkeypatch)._factory()
+    _block_tokenizer(monkeypatch)
+    inner.client = _RecordingEmbeddingsClient()
+    assert inner.embed_documents(["退货政策", "退款期限"]) == [[0.25, 0.5], [0.25, 0.5]]
+    assert inner.client.requests[0]["input"] == ["退货政策", "退款期限"]
+
+
+def test_openai_compatible_query_path_needs_no_tokenizer(monkeypatch):
+    """应用实际使用的路径（惰性包装 + 异步单条查询）同样不依赖分词。"""
+    embeddings = _openai_compatible(monkeypatch)
+    _block_tokenizer(monkeypatch)
+    fake = _RecordingAsyncEmbeddingsClient()
+    embeddings._inner = embeddings._factory()
+    embeddings._inner.async_client = fake
+    assert asyncio.run(embeddings.aembed_query("怎么退货")) == [0.25, 0.5]
+    assert fake.requests[0]["input"] == ["怎么退货"]
 
 
 def _make_index_dir(tmp: Path, identity: dict | None, legacy: bool = False):

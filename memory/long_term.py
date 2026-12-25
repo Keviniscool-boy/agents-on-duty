@@ -94,6 +94,9 @@ def _build_embeddings() -> tuple[object, dict]:
                 # 空字符串视为未配置，交给 openai 客户端报出清晰错误。
                 api_key=os.getenv("OPENAI_API_KEY") or None,
                 base_url=os.getenv("OPENAI_BASE_URL") or None,
+                # 直接发送原文。默认先用 tiktoken 分词：首次调用要从外网下载分词文件，
+                # 且发给服务的是 token 数组，许多 OpenAI 兼容服务并不支持。
+                check_embedding_ctx_length=False,
             )
         ),
         identity,
