@@ -146,7 +146,7 @@ flowchart TD
 
 - **Atomic merge on the MySQL path**: context updates go through `merge_working_context` inside a transaction with `SELECT ... FOR UPDATE` row locks — concurrent workers updating different fields of the same session no longer lose updates (including gap-lock deadlock backoff, `storage/mysql_store.py`).
 - **In-process fallback stays per-process**: it is only the last link of the read fallback chain; consistency comes from the Redis/MySQL tiers.
-- **Deployment note**: configure Redis for multi-worker deployments to share cache and rate-limit counters; the default compose setup is single-worker.
+- **Deployment note**: configure Redis for multi-worker deployments to share cache and rate-limit counters; the default compose setup is single-worker. The project is designed and accepted for one instance: accounts, tickets and LangGraph checkpoints live in SQLite and are not shared across instances. The [deployment topology guide](docs/deployment-topology.md) (Chinese) explains when to reconsider.
 - Redis and in-process rate-limit counters are independent; after Redis recovers, in-process counters are treated as reset.
 
 ## 🗂️ Project layout

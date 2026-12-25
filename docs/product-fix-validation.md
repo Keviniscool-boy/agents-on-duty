@@ -850,3 +850,26 @@
 - 接入边界是设计约定，不是已实现的能力；文中的“需要”“必须”均指接入之后的要求。状态映射表里的外部状态是语义示例，不是某一家的真实状态名。
 - 企业文档 01、03、04 本轮没有逐页复核，入口已如实标注。
 - 用户操作手册依据验收记录与源码文案更新，本轮没有在浏览器里重新走查。
+
+## 差异改进第三十项：单机与多实例部署决策说明
+
+日期：2026-12-25（Asia/Shanghai）。分支：同第二十八项。
+
+### 问题与修改
+
+- 交接要求先说明单机 / 多实例的决策及影响，再决定是否迁移共享存储，避免为了“企业级”盲目重构。仓库此前只有 README 里一句“多 worker 时配置 Redis”，没有说明哪些状态不跨实例、多实例会坏在哪里。
+- 新增 `docs/deployment-topology.md`：逐项列出每个状态的位置及多实例时的表现、会直接失效的五类问题、重新评估的条件、单机范围内建议做的事，以及确定要走多实例时的迁移顺序与验收要求。结论是保持单机单实例。
+- 部署手册增加“部署拓扑”一节；README 中英文、路线图、加固计划和企业文档入口链接到该文档。
+
+### 验证证据
+
+- 状态清单对照代码与配置核实：四个 SQLite 库的位置和表（`auth/database.py` 的 users / sessions / revoked_tokens / admin_events，`storage/after_sales.py` 的九张表，`tools/ticket_store.py` 的工单与幂等表，`agents/supervisor.py → create_sqlite_checkpointer`）；MySQL 与 Redis 的职责沿用 README 与既有验收；`docker-compose.yml` 为单个 `app` 容器，`Dockerfile` 的 `uvicorn` 不带 `--workers`，没有 `restart` 策略，`data/` 与 `vector_store/` 是宿主机目录挂载。
+- “没有后台恢复进程”：在 api、storage、tools、auth、tracing、memory 中检索 `while True`、`create_task` 等后台循环写法，只命中 SSE 请求内的流式循环；退款恢复由工作台接口触发，与售后说明一致。
+- “多实例互斥失效”的依据：认领、审批版本、一单一申请和会话轮次锁都通过同一 SQLite 文件上的 `BEGIN IMMEDIATE` 事务实现，没有跨主机锁。
+- 本轮改动的 8 份 Markdown 中 51 个相对链接全部有效；`git diff --check` 通过。
+
+### 验证边界
+
+- 本项只改文档，没有修改部署配置或产品代码；多实例与多 worker 仍然不受支持，也没有做任何多实例演练。
+- “同一主机多进程在本地磁盘上锁仍有效”是 SQLite 的一般性质，不是本项目的验收结论。
+- 容量部分没有新测量，引用的并发数字来自第二十七项的单机合成负载。
