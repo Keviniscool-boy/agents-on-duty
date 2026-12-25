@@ -782,5 +782,47 @@
 - 隔离 Uvicorn/LangGraph/MCP/MySQL/Redis 服务 **13 项通过**：两次强制重建 app 容器保留负责人、人工消息、原 MySQL 历史、认证和退款版本；真实持久化中断点仍可审批恢复，再重建重放只有一条决定及原通知。
 - 合成 **5,000 张工单、1,000 张退款、单工单 1,000 条消息**，完整遍历工单/退款分页无重复漏项。10/25 并发共 **700 次读取全部 200**，均小于本地单请求 5 秒预算；10 组双客服抢单返回 200/409，胜者同编号并发回复只保留一个消息编号。
 - p95 毫秒（10 / 25 并发）：health 29.32 / 36.57；工单分页 130.01 / 339.32；退款分页 579.96 / 1459.49；消息分页 252.30 / 590.81；更新标记 378.26 / 926.66。Docker 可见 20 逻辑 CPU、约 7.6 GiB 内存。这是本机合成数据基线，不是生产 SLA 或极限容量。
-- 脚本、锁定 Playwright 依赖和 CI `reception` job 入库；复跑、资源归属及清理步骤见 [接待验收手册](reception-reliability.md)。本地 JSON/截图在忽略目录 `evaluation/results/reception/`，CI 会上传证据。当前仅本地验证，远程 Checks 尚未运行。
+- 脚本、锁定 Playwright 依赖和 CI `reception` job 入库；复跑、资源归属及清理步骤见 [接待验收手册](reception-reliability.md)。本地 JSON/截图在忽略目录 `evaluation/results/reception/`，CI 会上传证据。远程结果见下节「PR #42 合并与远程 CI 复核」。
 - 所有故障和批量写入只发生在独立测试资源。模型配置为不可达本地地址，无真实供应商调用；退款暂停点通过图的公开接口预置，不能视作模型理解退款或知识质量证据。断线保留草稿只保证页面未刷新时有效。日常前端已重建，8080 和 8000 健康检查 200，日常 MySQL/Redis 数据保留。
+
+### PR #42 合并与远程 CI 复核（2026-12-25）
+
+本节最初只记录本地验收。以下为对照 GitHub 仓库、PR 与 CI 日志得到的远程结果：
+
+- PR #42（`fix/reception-reliability@a3a9186`）于 2026-12-13T10:08:36Z 合并，合并提交 `2328113`。复核时远程 `main` 即该提交，没有未合并 PR；本地 `main` 与之同步、工作区干净。
+- 合并提交的远程 CI [run 49096554412](https://github.com/Keviniscool-boy/agents-on-duty/actions/runs/49096554412) 四个 job 全部 success；分支提交的 PR 运行 `49096342603` 同样通过。
+- 逐项核对远程日志，与本节本地数字一致：`backend` 为 551 个通过、无跳过或失败（pytest `-q` 不输出汇总行，按进度点计数）；`frontend` 为 `# tests 64 / # pass 64 / # fail 0`，生产构建通过；`reception` 输出浏览器 13 条、服务 13 条 PASS（`"checks": 13`），并上传 `reception-acceptance` 证据后清理测试资源；`docker-smoke` 健康检查通过（假凭据下知识库为 degraded、0 文档，符合该 job 的预期）。
+- `reception` job 在 GitHub 托管 runner 上的并发读取：10/25 并发共 700 次全部 200；p95 毫秒（10 / 25 并发）为健康 7.48 / 14.98、工单分页 78.80 / 156.15、退款分页 245.48 / 520.90、消息分页 110.27 / 241.66、更新标记 120.65 / 353.14。与本节本机数值（如退款分页 579.96 / 1459.49）所处环境不同，只说明同一验收在另一台机器上通过，不用于比较性能。
+- 2026-12-25 本机复跑前端 `npm test`：64 项通过（Node 24.15，CI 为 Node 22）。本机 Docker 引擎未运行，本轮没有复跑后端全量与接待验收，后端 551 项以远程日志为准。
+- 至此本节修复满足路线图的阶段完成定义（代码、测试、CI、文档、合并）。验收范围与边界不变：合成数据、单机隔离环境，不代表生产容量、多机可用或真实知识回答质量。
+
+## 差异改进第二十八项：交接状态校准与知识评测现状复核
+
+日期：2026-12-25（Asia/Shanghai）。分支：`docs/handoff-status-and-knowledge-eval`，基于 `main` 的 `2328113`。
+
+### 问题与修改
+
+- 交接时有两处状态落后于仓库：测试与质量报告停在 2026-12-12 的 491 项；第二十七项写“远程 Checks 尚未运行”。同类过期表述还出现在接待验收报告（“尚未运行”“仅本地提交，不推送、不合并”）、加固计划的“本轮”标题，以及路线图中阶段三、四的“仍需 CI 通过并合并后最终确认”。
+- 对照 GitHub 的 PR、CI run 与日志后逐一修正；路线图补上阶段八（PR #16–#42）和三项未完成事项。改动限于文档，不重新声明任何验证结论。
+- 知识问答：复核评测集、配置与报告机制，并用极小请求确认凭据现状（见下）。新增 `python -m evaluation.check_knowledge_env`：复用应用的 embedding 客户端发送 1 次请求，只输出提供商、模型、`ok`、`http_status`、`provider_code` 和向量维度，不输出密钥、地址或异常原文；可用退出 0，否则退出 1。`docs/knowledge-evaluation.md` 增加“当前状态”“需要的凭据”和“取得基线的顺序”。
+- 复核中发现并处理：langchain-community 把 DashScope 的 400/401 响应转成普通 `ValueError`，状态码只留在消息文本里。预检按该固定格式还原状态码与错误码；格式不符时仍只报异常类型，不会误报成功。
+- 没有修改 RAG 检索、重排、提示词或产品代码，没有产生质量数字。
+
+### 验证证据
+
+- 远程：PR #42 于 2026-12-13T10:08:36Z 合并为 `2328113`，无未合并 PR；CI run `49096554412` 四个 job success。日志核对为后端 551 个通过点（无跳过或失败）、前端 `tests 64 / pass 64 / fail 0`、`reception` 浏览器 13 条与服务 13 条 PASS、证据制品上传成功，明细见第二十七项的复核小节。
+- 本地（Python 3.12.13，隔离环境，Redis 与 MySQL 指向不可达端口）：新增 `test_knowledge_env_check.py` **15 项通过**，覆盖有效凭据、带状态码的拒绝、DashScope 封装的 `ValueError` / `HTTPError` 消息、非封装格式的消息不被解析、未配置凭据时不发请求、超时、异常向量，以及 CLI 输出不含密钥和地址。含新增用例的知识/评测相关回归合计 **96 项通过**，无失败或跳过。`pytest --collect-only` 为 49 个文件 **566 项**（原 551 + 15）。
+- 真实预检（本机 `.env`）：`{"ok": false, "provider": "dashscope", "model": "qwen3.7-text-embedding-flash", "error": "ValueError", "http_status": 401, "provider_code": "InvalidApiKey"}`，退出码 1，输出不含密钥或地址；与直接请求 DashScope 得到的 `InvalidApiKey` 一致。
+- 成功路径：在本机启动一个只实现 `POST /v1/embeddings` 的临时 HTTP 服务，返回固定三维向量；以进程环境变量指向它（`DASHSCOPE_API_KEY` 留空），经真实 OpenAI SDK 客户端得到 `{"ok": true, "provider": "openai-compatible", "dimensions": 3}`、退出码 0。另两种选择也符合应用逻辑：设置 `DASHSCOPE_API_KEY` 时仍优先走 DashScope（返回 401）；两项都不配置时返回 `credential_missing`。
+- 凭据现状（每项 1 个极小请求）：DashScope 401；该值不是 DashScope 常见的 key 格式；DashScope 国际站域名本机 DNS 无法解析；聊天服务的 `/models` 共 18 个模型且无 embedding；聊天模型 `gpt-6-luna` 单次 HTTP 200、5.84 秒。
+- 前端 `npm test` 64 项通过（Node 24.15）；本轮改动的 8 份 Markdown 中 38 个相对链接全部有效；`git diff --check` 通过。
+
+### 验证边界
+
+- 本机 Docker 引擎未运行，没有复跑后端全量与接待验收；后端 551 项以远程 CI 日志为准。加入新测试后的完整套件（566 项）只在本地跑了知识/评测相关部分，完整结果需由 PR 的 CI 确认。
+- 成功路径只在本机临时服务上验证，不代表任何真实 embedding 服务可用；真实供应商下的 `ok: true` 尚未观察到。
+- 探测结论只代表复核当时的部署配置和网络。没有验证 DashScope 国际站，也没有尝试未列出的 embedding 模型名。
+- 本机系统代理指向 `127.0.0.1:7897`，httpx 会经它访问本机地址：首次成功路径演练因此超时，设置 `NO_PROXY` 排除本机地址后通过。这是宿主机环境问题，容器不继承该代理；已写入评测说明。
+- 应用侧的观察：`memory/long_term.py` 只记录异常类型名，日志里看到的是 `ValueError` 而不是 401；`/api/knowledge/status` 也只报告 `degraded`。目前排障需借助预检命令，本轮没有修改产品代码。
+- 知识问答质量、Pi 对比、真实模型 p50/p95 仍未验证；单次聊天探测的耗时不是性能结论。
+- 本节记录本地改动与核对；远程 CI 与合并状态以对应 PR Checks 和 Git 记录为准。

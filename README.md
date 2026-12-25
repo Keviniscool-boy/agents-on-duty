@@ -93,10 +93,10 @@ docker compose up --build -d
 
 ## 🛠️ 后续方向
 
-路线图阶段一至六均已合并。后续重点：
+路线图阶段一至八均已合并。当前还没有真实的知识回答质量基线：Embedding 凭据仍不可用。后续重点：
 
-- 在真实模型与 embedding 下运行 Pi 与 LangGraph RAG 的对比，并补充断言级的引用/结论对应验证；
-- 知识库发布与权限管理、真实业务系统接入；
+- 先取得知识问答基线——凭据可用后跑固定 36 题评测并归因失败，再在真实模型与 embedding 下运行 Pi 与 LangGraph RAG 的对比，并补充断言级的引用/结论对应验证；
+- 知识库发布与权限管理；明确真实业务系统的接入边界，以及单机或多实例的部署目标，再决定改造；
 - 保持 Pi 只作为知识问答实验，退款、审批、权限、幂等和审计继续由 LangGraph + FastAPI 负责。
 
 具体计划见 [优化路线图](docs/optimization-roadmap.md)。
@@ -249,7 +249,7 @@ DASHSCOPE_API_KEY=dummy-key-for-ci python -m pytest -q
 
 自动化测试覆盖退款规则与幂等、人工接管与恢复、权限隔离、合规回路和知识库降级。图级测试使用假模型，不调用真实 LLM 或执行真实退款。
 
-知识问答可按固定政策问题重复评测，核对本轮实际来源、回答正文和失败率；改写或重排不可用时继续使用原问题和原检索顺序。评测方法见 [知识问答验收](docs/knowledge-evaluation.md)。
+知识问答可按固定政策问题重复评测，核对本轮实际来源、回答正文和失败率；改写或重排不可用时继续使用原问题和原检索顺序。运行前先用 `python -m evaluation.check_knowledge_env` 确认 Embedding 凭据可用。评测方法见 [知识问答验收](docs/knowledge-evaluation.md)。
 
 | 关注点 | 主要测试文件 |
 |---|---|

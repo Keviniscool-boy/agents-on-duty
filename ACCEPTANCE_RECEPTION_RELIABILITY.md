@@ -36,8 +36,8 @@ Docker 宿主可见 20 个逻辑 CPU、约 7.6 GiB 内存。测试使用合成�
 
 ## 复跑与交付边界
 
-- 脚本、锁定的浏览器依赖和独立 CI `reception` job 已入库；步骤见 [复跑手册](docs/reception-reliability.md)。远程 CI 尚未运行，不能以本地通过代替 Checks。
-- 原始 JSON/截图保留在本地忽略目录 `evaluation/results/reception/`，不提交；CI 将上传同类证据。
+- 脚本、锁定的浏览器依赖和独立 CI `reception` job 已入库；步骤见 [复跑手册](docs/reception-reliability.md)。PR #42 已于 2026-12-13 合并（`2328113`），远程 CI 四个 job 通过，`reception` job 的 13 + 13 项在 GitHub runner 上复现，详见[持续验收记录](docs/product-fix-validation.md)的「PR #42 合并与远程 CI 复核」。
+- 原始 JSON/截图保留在本地忽略目录 `evaluation/results/reception/`，不提交；CI 的 `reception` job 另行上传同类证据（`reception-acceptance`）。
 - 测试未读取或修改真实 `.env`，未使用真实供应商凭据。退款暂停点经公开图状态接口构造，后续审批恢复真实执行；不验证模型退款理解、Embedding 或知识答案质量。
 - 消息断线重试与草稿保留仅覆盖页面未关闭的场景；刷新后恢复会话，不保证恢复未发送草稿或自动重发未确认内容。
-- 日常前端已重建，8080 页面与 8000 健康接口均返回 200；日常 MySQL/Redis 及数据保留。此次仅本地提交，不推送、不合并。
+- 日常前端已重建，8080 页面与 8000 健康接口均返回 200；日常 MySQL/Redis 及数据保留。该分支其后经 PR #42 合并进 `main`。

@@ -68,10 +68,10 @@ Chat requests pause the agent workflow; requests created directly on the orders 
 
 ## Next steps
 
-Stages 1–6 of the roadmap are merged. Next:
+Stages 1–8 of the roadmap are merged. There is no real knowledge-answering baseline yet: the embedding credential is still unavailable. Next:
 
-- run the Pi vs LangGraph RAG comparison with real models/embeddings and add assertion-level citation/claim checks;
-- add knowledge publishing and permissions, plus real business-system integration;
+- establish the knowledge baseline first — once the credential works, run the fixed 36-question evaluation and trace each failure, then run the Pi vs LangGraph RAG comparison with real models/embeddings and add assertion-level citation/claim checks;
+- add knowledge publishing and permissions; define the real business-system integration boundary and the single-host vs multi-instance deployment target before changing anything;
 - keep Pi as a knowledge-only experiment; refunds, approvals, permissions, idempotency and audit stay in LangGraph + FastAPI.
 
 See the [roadmap](docs/optimization-roadmap.md).
@@ -230,7 +230,9 @@ Automated tests cover refund rules and idempotency, human handoff and recovery, 
 
 The 8 scripts in `evaluation/` run against a live service: routing accuracy, RAG quality,
 compliance interception, MCP resilience, memory consistency, auth security, plus locust
-load tests. See each script's header for usage.
+load tests. See each script's header for usage. Before a knowledge run,
+`python -m evaluation.check_knowledge_env` confirms the embedding credential with one small
+request and prints no keys; see the [knowledge evaluation guide](docs/knowledge-evaluation.md) (Chinese).
 </details>
 
 ## 🛠️ Tech stack

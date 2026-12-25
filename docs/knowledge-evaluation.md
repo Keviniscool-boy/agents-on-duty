@@ -2,11 +2,47 @@
 
 目的：先确认回答是否来自本轮政策、失败是否被如实统计，再决定是否调整检索与重排。当前固定 36 个问题，涵盖普通/特殊商品、质量问题、会员先行退款、缺失政策及人工协助边界。政策均为仓库的模拟政策，不能当真实企业规则。
 
+## 当前状态（2026-12-25 复核）
+
+**真实质量基线仍未取得，阻塞点是 Embedding 凭据。**评测集、预检、报告与对照工具已入库并有回归测试；取得有效凭据后按下文执行即可，不需要先改检索策略。跑出基线后应更新本节，而不是保留旧结论。
+
+已就绪：
+
+- 固定集 36 题：31 题应答、3 题拒答、2 题转人工，覆盖现有 7 份政策的全部 `doc_id`。
+- 评测器先读知识状态与环境指纹，已知降级时不发题；运行中出现知识降级、401 / 403 / 429 即停止；未执行题次单独统计，不完整报告退出码为 1。
+- 对照工具拒绝比较配置或语料不一致的报告；Pi 对比脚本读取同一批题目和同一套政策。
+
+阻塞点（复核时对每个端点只发 1 个极小请求，未输出密钥或地址）：
+
+| 检查 | 结果 |
+|---|---|
+| 部署配置的 DashScope key 与 `EMBEDDING_MODEL` | HTTP 401 `InvalidApiKey`；2026-12-13 与 12-25 两次结果相同 |
+| 该 key 的格式 | 与 DashScope 常见的 `sk-` 加 32 位十六进制不符，可能是其他服务的 key |
+| DashScope 国际站端点 | 本机 DNS 无法解析，无法判断是否地域不匹配 |
+| 备用路径：聊天模型所在的 OpenAI 兼容服务 | `/models` 共 18 个模型，没有 embedding 模型 |
+| 聊天模型（`gpt-6-luna`） | 单次探测 HTTP 200，约 5.8 秒，可用于评测 |
+
+需要的凭据，二选一（写入部署环境，`.env` 不入库）：
+
+1. **有效的阿里云百炼（DashScope）API key**，且账号能调用 `EMBEDDING_MODEL` 指定的模型。沿用 `DASHSCOPE_API_KEY` 即可，代码无需改动。
+2. **一个同时提供聊天模型和 `/embeddings` 的 OpenAI 兼容服务**：留空 `DASHSCOPE_API_KEY`，把 `EMBEDDING_MODEL` 改成该服务的 embedding 模型名。当前聊天服务不提供 embedding，这条路需要更换或新增服务。
+
+当前代码假定聊天与 embedding 共用 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。若两者来自不同服务，需要先增加独立的 embedding 地址与密钥配置，才能走第 2 条路。
+
 ## 运行
 
-1. 启动服务，确认模型支持 Chat Completions 和当前参数，知识库状态可用。
-2. 使用专门的测试账号登录，取登录接口返回的短期 `access_token`，放入当前进程环境变量；不要写进仓库、报告或截图。
-3. 在仓库根执行（PowerShell）：
+1. 预检 Embedding 凭据。它用应用自己的客户端发 1 个极小请求，不启动服务，也不输出密钥或地址：
+
+   ```bash
+   python -m evaluation.check_knowledge_env
+   ```
+
+   只有 `"ok": true` 且带 `dimensions` 才继续；`http_status` / `provider_code`（如 401 / `InvalidApiKey`）、`credential_missing` 或超时都表示凭据仍不可用。更换过 embedding 模型或提供商后，服务启动时会检测到身份变化并重建索引；没有重建时删除 `vector_store/` 再启动。
+
+   预检在宿主机上运行并沿用本机代理设置。本机配置了系统代理时，请求可能超时或返回 502，可设置 `NO_PROXY` 排除 embedding 服务地址后重试；容器内的服务不继承宿主机的系统代理，两者的网络路径可能不同。
+2. 启动服务，确认模型支持 Chat Completions 和当前参数，`GET /api/knowledge/status` 的 `status` 为 `ready` 或 `unknown`、`documents` 大于 0（当前政策为 22 个片段）。
+3. 使用专门的测试账号登录，取登录接口返回的短期 `access_token`，放入当前进程环境变量；不要写进仓库、报告或截图。
+4. 在仓库根执行（PowerShell）：
 
 ```powershell
 $env:EVALUATION_API_URL = "http://localhost:8000"
@@ -20,6 +56,13 @@ Remove-Item Env:EVALUATION_BEARER_TOKEN
 评测先读取目标服务的知识状态和环境指纹。已知降级、空库、状态结构不完整或缺少指纹时，不发送聊天请求；状态 `unknown` 但已有文档时允许开始，它并不表示 Embedding 已主动探测成功。运行中首次返回知识降级，或聊天接口返回 401 / 403 / 429，停止后续题目；正常的政策拒答不会触发停止。不会自动重试或绕过限流。
 
 旧脚本自动在本机 SQLite 建用户，可能拿本地令牌去访问另一套服务；新版必须显式提供目标服务测试账号的令牌。
+
+## 取得基线的顺序
+
+1. 先每题 1 次跑完整 36 题。一道知识题通常经过改写、重排、正文 3 次模型调用，路由与合规没有被规则短路时再加 2 次，合规重写还会增加；先确认耗时和费用可接受，再用 `--repeat 3` 取稳定结果。
+2. 先看 `evaluation_complete` 与 `blocked_reason`，再看 `unavailable_or_invalid` 和 `failures`。逐条归因：检索没命中（`source_match` 为假）、命中但答错（`keyword_match` 为假）、应拒答却作答或相反（`action_match` 为假）、超时或服务错误。
+3. 只有同一类失败重复出现时，才针对它调整阈值、重排或提示词；调整后用相同题目、重复次数和配置重跑，再用 `compare.py` 对照。配置或语料指纹不同时对照会被拒绝。
+4. LangGraph 基线完整后，再按 [Pi 知识助手实验](pi-knowledge-agent.md) 运行 `pi_comparison.py`。
 
 ## 看什么
 
