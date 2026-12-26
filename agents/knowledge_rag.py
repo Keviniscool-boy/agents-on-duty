@@ -12,14 +12,8 @@ from tracing.otel_config import trace_agent_call
 MIN_ANSWER_SCORE = 0.5
 REFUSAL_MESSAGE = "当前知识库没有相关信息，暂时无法确认。"
 LOW_CONFIDENCE_MESSAGE = "当前知识库没有足够确定的信息，暂时无法确认。"
-HANDOFF_TERMS = ("订单", "物流", "退款", "售后", "会员", "账户", "提现", "发票")
 AUXILIARY_TIMEOUT_SECONDS = 3.0
 logger = logging.getLogger(__name__)
-
-
-def _needs_handoff(user_message: str) -> bool:
-    """业务关键问题在无法作答时建议转人工，而不是让用户自行猜测。"""
-    return any(term in user_message for term in HANDOFF_TERMS)
 
 
 class KnowledgeRAGAgent:
@@ -95,7 +89,8 @@ class KnowledgeRAGAgent:
                     "knowledge_rag": message,
                     "sources": [],
                     "knowledge_decision": "refuse",
-                    "handoff_required": _needs_handoff(user_message),
+                    # 知识库答不了就一律建议转人工，不按问题里的业务词区分。
+                    "handoff_required": True,
                     "knowledge_confidence": top_score,
                 },
             }

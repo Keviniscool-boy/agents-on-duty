@@ -71,6 +71,8 @@
 | 降级原因泄露密钥、地址或异常原文 | 日志与输出断言 | `test_embedding_degradation.py::test_embedding_failure_is_classified_without_provider_message`、`test_knowledge_env_check.py::test_cli_failure_exits_one_and_output_hides_key_and_endpoint` |
 | OpenAI 兼容 Embedding 依赖外网分词文件、失败读数误导 | 构造回归（分词编码取不到时仍以原文请求，同步与异步） | `test_embedding_provider.py::test_openai_compatible_client_sends_text_without_tokenizer`、`test_embedding_provider.py::test_openai_compatible_query_path_needs_no_tokenizer` |
 | Embedding 与聊天模型不是同一家服务 | 配置回归（优先级、地址与密钥来源、空白视为未配置、预检识别独立密钥） | `test_embedding_provider.py::test_separate_embedding_service_wins_over_dashscope`、`test_embedding_provider.py::test_embedding_key_alone_keeps_chat_address`、`test_embedding_provider.py::test_blank_embedding_settings_keep_dashscope`、`test_knowledge_env_check.py::test_separate_embedding_key_alone_is_a_credential` |
+| 知识库答不了时只有部分问题建议转人工 | 单元测试（拒答一律带转人工建议） | `test_stage4.py::test_refusal_always_suggests_handoff` |
+| 走业务路径的问题被计为知识回答失败，或混入知识比例与耗时 | 评测器回归（分流判定、分开统计、固定集构成） | `test_knowledge_reliability.py::test_business_cases_check_routing_and_stay_out_of_knowledge_metrics`、`test_knowledge_reliability.py::test_case_expectations_accept_business_and_reject_unknown_actions` |
 | 同步存储调用阻塞事件循环 | 真实锁等待与并发回归 | `test_async_storage.py::test_short_term_mysql_does_not_block_other_coroutines`、`test_auth_audit_async.py::test_health_responds_while_auth_store_is_waiting` |
 | 一条 SQL 等待拖住其他会话 | 真实 MySQL 回归（锁等待、满池） | `test_mysql_pool.py::test_waiting_sql_does_not_hold_up_another_session`、`test_mysql_pool.py::test_full_pool_rejects_within_wait_budget_and_recovers` |
 | 依赖已接通但不回应 | 真实 socket 超时回归 | `test_storage_timeouts.py::test_silent_dependency_returns_to_fallback_within_deadline` |

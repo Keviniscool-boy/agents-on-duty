@@ -4,10 +4,10 @@
     "rag": {
       "cases": "rag_cases.jsonl",
       "runner": "run_rag_eval.py",
-      "metric_version": "2026.12-rag-reviewed-v2",
+      "metric_version": "2026.12-rag-reviewed-v4",
       "auth_env": "EVALUATION_BEARER_TOKEN",
-      "metric_scope": "reviewed source / action / answer-body lexical regression; not factual entailment",
-      "scenarios": ["normal", "refusal", "handoff"]
+      "metric_scope": "reviewed source / action / answer-body lexical regression; not factual entailment; business-expected cases check routing only",
+      "scenarios": ["normal", "refusal", "handoff", "business"]
     },
     "routing": {
       "cases": "routing_cases.jsonl",

@@ -108,8 +108,39 @@ def test_failed_or_old_schema_responses_never_count_as_correct(status, changes):
     row = score_response(case, status, {**DATA, **changes}, 5)
     assert not row["valid"] and not row["passed"]
     summary = summarize([row])
+    summary = summarize([row])
     assert summary["valid_responses"] == 0 and summary["failed"] == 1
-    assert summary["keyword_match_percent"] is None and summary["p95_ms"] is None
+    assert summary["keyword_match_percent"] is None and summary["p50_ms"] is None
+
+
+def test_business_cases_check_routing_and_stay_out_of_knowledge_metrics():
+    from evaluation.run_rag_eval import score_response, summarize
+    case = {"id": "b", "question": "查询物流要提供什么？", "expected_source": None,
+            "expected_action": "business", "expected_keywords": ["订单号"]}
+    reply = {"response": "请提供订单号。", "knowledge_sources": [], "knowledge_decision": "",
+             "compliance_passed": True, "current_agent": "ticket_handler"}
+    routed = score_response(case, 200, reply, 200)
+    assert routed["passed"] and routed["action_match"]
+    answered_by_knowledge = score_response(case, 200, {
+        **reply, "current_agent": "knowledge_rag", "knowledge_decision": "answer",
+        "knowledge_sources": ["POL-X v1 §A"],
+    }, 9000)
+    assert not answered_by_knowledge["valid"] and answered_by_knowledge["error"] == "not_routed_to_business"
+    summary = summarize([routed, score_response(CASE, 200, DATA, 9000)])
+    assert summary["business_routing_passed"] == 1 and summary["business_samples"] == 1
+    assert summary["knowledge_samples"] == 1 and summary["latency_samples"] == 1
+    assert summary["p50_ms"] == 9000 and summary["p95_ms"] == 9000
+
+
+def test_case_expectations_accept_business_and_reject_unknown_actions(tmp_path):
+    from collections import Counter
+    from evaluation.run_rag_eval import CASES_PATH, load_cases
+    unknown = tmp_path / "cases.jsonl"
+    unknown.write_text('{"id":"a","question":"q","expected_action":"ticket"}\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_cases(unknown)
+    # 固定集的预期随产品决定调整：三题走业务路径，三题拒答并建议转人工。
+    assert Counter(c["expected_action"] for c in load_cases(CASES_PATH)) == {"answer": 30, "handoff": 3, "business": 3}
 
 
 def test_evaluation_uses_this_response_sources_not_answer_mentions_alone():

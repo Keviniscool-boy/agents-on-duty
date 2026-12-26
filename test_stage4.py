@@ -91,6 +91,21 @@ def test_knowledge_rag_refuses_without_results():
     assert "没有相关信息" in result["final_response"]
 
 
+def test_refusal_always_suggests_handoff():
+    """知识库答不了就建议转人工，不取决于问题里有没有业务词。"""
+    agent = KnowledgeRAGAgent(FakeLLM(["query"]), EmptyMemory())
+    result = asyncio.run(
+        agent.process(
+            {
+                "messages": [HumanMessage(content="今天天气怎么样")],
+                "sub_results": {},
+            }
+        )
+    )
+    assert result["sub_results"]["knowledge_decision"] == "refuse"
+    assert result["sub_results"]["handoff_required"] is True
+
+
 def test_knowledge_rag_refuses_low_confidence():
     agent = KnowledgeRAGAgent(FakeLLM(["query", "0"]), LowScoreMemory())
     result = asyncio.run(

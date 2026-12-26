@@ -20,6 +20,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from evaluation.suite import build_report, dataset_info, write_report
 
 CASES_PATH = Path(__file__).with_name("rag_cases.jsonl")
+# business：产品决定这类问题交给订单 / 人工路径，回答不经过知识库，也不带来源。
+EXPECTED_ACTIONS = {"answer", "refuse", "handoff", "business"}
 
 
 def load_cases(path=CASES_PATH):
@@ -27,7 +29,7 @@ def load_cases(path=CASES_PATH):
     if not cases or len({c["id"] for c in cases}) != len(cases):
         raise ValueError("evaluation cases must be nonempty with unique IDs")
     for case in cases:
-        if not case.get("question") or case.get("expected_action") not in {"answer", "refuse", "handoff"}:
+        if not case.get("question") or case.get("expected_action") not in EXPECTED_ACTIONS:
             raise ValueError("invalid evaluation case")
     return cases
 
@@ -37,13 +39,17 @@ def score_response(case, status, data, elapsed_ms, *, error=""):
     answer = data.get("response", "")
     sources = data.get("knowledge_sources")
     decision = data.get("knowledge_decision", "")
+    business = case["expected_action"] == "business"
     valid = (not error and status == 200 and isinstance(answer, str) and bool(answer.strip())
-             and isinstance(sources, list) and all(isinstance(s, str) and s for s in sources)
-             and data.get("compliance_passed") is True and decision in {"answer", "refuse"})
+             and data.get("compliance_passed") is True
+             and (data.get("current_agent") == "ticket_handler" if business else
+                  isinstance(sources, list) and all(isinstance(s, str) and s for s in sources)
+                  and decision in {"answer", "refuse"}))
     if not valid:
-        error = error or (f"http_{status}" if status != 200 else "invalid_or_degraded_reply")
+        error = error or (f"http_{status}" if status != 200 else
+                          "not_routed_to_business" if business else "invalid_or_degraded_reply")
     sources = sources if isinstance(sources, list) and all(isinstance(s, str) for s in sources) else []
-    actual_action = "handoff" if data.get("handoff_required") is True else decision
+    actual_action = "business" if business else ("handoff" if data.get("handoff_required") is True else decision)
     expected_source = case.get("expected_source")
     # These are lexical regression checks, not factual entailment scores.
     source_match = (any(s.startswith(expected_source + " ") for s in sources) if expected_source else not sources)
@@ -58,7 +64,7 @@ def score_response(case, status, data, elapsed_ms, *, error=""):
     action_match = actual_action == case["expected_action"]
     return {
         "id": case["id"], "question": case["question"], "status_code": status,
-        "attempted": True, "skipped": False,
+        "attempted": True, "skipped": False, "expected_action": case["expected_action"],
         "session_id": data.get("session_id", ""), "trace_id": data.get("trace_id", ""),
         "valid": bool(valid), "error": error, "answer": answer if isinstance(answer, str) else "",
         "answer_body": answer_body,
@@ -82,14 +88,19 @@ def percentile(values, fraction):
 def summarize(rows):
     attempted = [r for r in rows if r.get("attempted", True)]
     valid = [r for r in attempted if r["valid"]]
-    latencies = [r["elapsed_ms"] for r in valid]
+    # 走业务路径的用例只检查是否被正确分流，不计入知识回答的比例和耗时。
+    business = [r for r in attempted if r.get("expected_action") == "business"]
+    knowledge = [r for r in valid if r.get("expected_action") != "business"]
+    latencies = [r["elapsed_ms"] for r in knowledge]
     def rate(key):
-        return round(100 * sum(r[key] for r in valid) / len(valid), 2) if valid else None
+        return round(100 * sum(r[key] for r in knowledge) / len(knowledge), 2) if knowledge else None
     return {
         "planned_samples": len(rows), "attempted_samples": len(attempted),
         "skipped_samples": len(rows) - len(attempted),
         "passed": sum(r["passed"] for r in attempted), "failed": sum(not r["passed"] for r in attempted),
         "valid_responses": len(valid), "unavailable_or_invalid": len(attempted) - len(valid),
+        "knowledge_samples": len(knowledge),
+        "business_routing_passed": sum(r["passed"] for r in business), "business_samples": len(business),
         "source_match_percent": rate("source_match"), "action_match_percent": rate("action_match"),
         "keyword_match_percent": rate("keyword_match"), "citation_scope_percent": rate("citation_scope_valid"),
         "latency_samples": len(latencies), "p50_ms": percentile(latencies, .5), "p95_ms": percentile(latencies, .95),
@@ -183,7 +194,7 @@ async def run(args):
         "path": "server_loaded_corpus", "sha256": initial.get("corpus_fingerprint", ""),
         "documents": initial.get("documents", 0),
     }, extra={
-        "suite_version": "2026.12-rag-reviewed-v3", "model": initial.get("model", ""),
+        "suite_version": "2026.12-rag-reviewed-v4", "model": initial.get("model", ""),
         "embedding_model": initial.get("embedding_model", ""), "embedding_provider": initial.get("embedding_provider", ""),
         "configuration_fingerprint": initial.get("configuration_fingerprint", ""),
         "server_before": initial, "server_after": final, "environment_consistent": consistent,
@@ -191,7 +202,7 @@ async def run(args):
         "knowledge_error": initial.get("error") or final.get("error") or None,
         "failures": [row for row in rows if row["attempted"] and not row["passed"]],
         "summary": summarize(rows),
-        "metric_limits": "Lexical/action/source regression only; selected reviewed references, not raw retrieval recall or factual entailment. Latency excludes preflight; no warmup exclusion.",
+        "metric_limits": "Lexical/action/source regression only; selected reviewed references, not raw retrieval recall or factual entailment. Business-expected cases check routing only and stay out of knowledge ratios and latency. Latency excludes preflight; no warmup exclusion.",
     })
     path = write_report(report, args.output)
     print(json.dumps({**report["summary"], "evaluation_complete": complete,
