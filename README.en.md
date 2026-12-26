@@ -39,7 +39,7 @@ Customers can view their orders and requests. Support agents can review the hand
 ## 🚀 Quick Start
 
 > [!TIP]
-> You need Docker, an OpenAI-compatible chat model, and an embedding service — set `DASHSCOPE_API_KEY` for the Aliyun-native path, or leave it empty to reuse `OPENAI_BASE_URL` with any OpenAI-compatible endpoint.
+> You need Docker, an OpenAI-compatible chat model, and an embedding service — set `DASHSCOPE_API_KEY` for the Aliyun-native path, or use any OpenAI-compatible endpoint (it reuses `OPENAI_BASE_URL` by default; set `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` to point it elsewhere).
 
 ```bash
 # 1. Configure the environment
@@ -48,7 +48,7 @@ cd agents-on-duty
 cp .env.example .env
 #    Edit .env — at minimum:
 #    OPENAI_API_KEY / OPENAI_BASE_URL / MODEL_NAME
-#    Embedding credentials (DASHSCOPE_API_KEY or a compatible endpoint),
+#    Embedding credentials (DASHSCOPE_API_KEY, or EMBEDDING_BASE_URL / EMBEDDING_API_KEY),
 #    MYSQL_PASSWORD, and JWT_SECRET_KEY
 #    Set FRONTEND_PORT=8081 if port 8080 is occupied
 

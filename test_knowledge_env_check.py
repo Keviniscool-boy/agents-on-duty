@@ -90,10 +90,22 @@ def test_message_without_wrapper_format_is_not_parsed_into_the_output(configured
 def test_missing_credential_is_reported_without_sending_a_request(monkeypatch):
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
     embeddings = use(monkeypatch, FakeEmbeddings(vector=[0.1]))
     assert asyncio.run(check.probe_embedding()) == {
         "ok": False, "provider": None, "model": None, "reason": "credential_missing"}
     assert embeddings.calls == 0
+
+
+def test_separate_embedding_key_alone_is_a_credential(monkeypatch):
+    """只配置 EMBEDDING_API_KEY（向量与聊天不是同一家服务）时照常预检。"""
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("EMBEDDING_API_KEY", PRIVATE_KEY)
+    embeddings = use(monkeypatch, FakeEmbeddings(vector=[0.1, 0.2]))
+    result = asyncio.run(check.probe_embedding())
+    assert result == {"ok": True, **IDENTITY, "dimensions": 2} and embeddings.calls == 1
+    assert PRIVATE_KEY not in json.dumps(result)
 
 
 def test_timeout_is_a_failure_not_a_success(configured, monkeypatch):

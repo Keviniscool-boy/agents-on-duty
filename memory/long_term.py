@@ -65,41 +65,35 @@ class _LazyEmbeddings:
 def _build_embeddings() -> tuple[object, dict]:
     """选择 embedding 实现。
 
-    显式配置 DASHSCOPE_API_KEY 时优先走 DashScope 原生接口（保持向后兼容）；
-    否则走 OpenAI 兼容接口（OPENAI_BASE_URL + OPENAI_API_KEY + EMBEDDING_MODEL），
-    任何提供 /embeddings 的服务都可用。
-    返回 (embeddings 实例, 供索引校验的身份标识)。
+    显式配置 EMBEDDING_BASE_URL 或 EMBEDDING_API_KEY 时走该 OpenAI 兼容接口，
+    embedding 可以和聊天模型使用不同的服务；否则显式配置 DASHSCOPE_API_KEY 时
+    优先走 DashScope 原生接口（保持向后兼容）；否则复用聊天的
+    OPENAI_BASE_URL + OPENAI_API_KEY，任何提供 /embeddings 的服务都可用。
+    模型统一由 EMBEDDING_MODEL 指定。返回 (embeddings 实例, 供索引校验的身份标识)。
     """
+    model = os.getenv("EMBEDDING_MODEL", "text-embedding-v3")
+    embedding_base_url = (os.getenv("EMBEDDING_BASE_URL") or "").strip()
+    embedding_key = (os.getenv("EMBEDDING_API_KEY") or "").strip()
     dashscope_key = os.getenv("DASHSCOPE_API_KEY")
-    if dashscope_key:
+    if not (embedding_base_url or embedding_key) and dashscope_key:
         return (
-            DashScopeEmbeddings(
-                model=os.getenv("EMBEDDING_MODEL", "text-embedding-v3"),
-                dashscope_api_key=dashscope_key,
-            ),
-            {
-                "provider": "dashscope",
-                "model": os.getenv("EMBEDDING_MODEL", "text-embedding-v3"),
-            },
+            DashScopeEmbeddings(model=model, dashscope_api_key=dashscope_key),
+            {"provider": "dashscope", "model": model},
         )
 
-    identity = {
-        "provider": "openai-compatible",
-        "model": os.getenv("EMBEDDING_MODEL", "text-embedding-v3"),
-    }
     return (
         _LazyEmbeddings(
             lambda: OpenAIEmbeddings(
-                model=os.getenv("EMBEDDING_MODEL", "text-embedding-v3"),
+                model=model,
                 # 空字符串视为未配置，交给 openai 客户端报出清晰错误。
-                api_key=os.getenv("OPENAI_API_KEY") or None,
-                base_url=os.getenv("OPENAI_BASE_URL") or None,
+                api_key=embedding_key or os.getenv("OPENAI_API_KEY") or None,
+                base_url=embedding_base_url or os.getenv("OPENAI_BASE_URL") or None,
                 # 直接发送原文。默认先用 tiktoken 分词：首次调用要从外网下载分词文件，
                 # 且发给服务的是 token 数组，许多 OpenAI 兼容服务并不支持。
                 check_embedding_ctx_length=False,
             )
         ),
-        identity,
+        {"provider": "openai-compatible", "model": model},
     )
 
 

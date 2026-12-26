@@ -947,3 +947,26 @@
 - 没有设置 `encoding_format`。langchain-openai 建议对非 OpenAI 服务可选设为 `float` 以避免 base64 问题，是否需要取决于所选服务，接入真实服务时再确认。
 - 本项之后没有重跑接待验收与远程 CI。接待栈的配置（地址不可达）下降级结论已由上述探测在新镜像上直接验证，验收脚本不断言失败类型；远程结果以随后的 PR 为准。
 - 本机容器的对外网络依赖 Docker Desktop 配置的本地代理，当前没有运行。这只影响本机实测，不是代码问题；日常 Compose 栈的应用容器走同一出口，推断在代理恢复前同样连不上外部模型，未单独验证。
+
+## 差异改进第三十四项：Embedding 可与聊天模型分别配置
+
+日期：2026-12-26（Asia/Shanghai）。分支：同第二十八项。
+
+### 问题与修改
+
+- 部署者提供了可用的 OpenAI 兼容 embedding 服务，但聊天模型在另一家服务。原代码假定两者共用 `OPENAI_BASE_URL` / `OPENAI_API_KEY`，并且只要设置了 `DASHSCOPE_API_KEY` 就优先走 DashScope，这组凭据无法与现有聊天配置并存。
+- `memory/long_term.py::_build_embeddings` 增加 `EMBEDDING_BASE_URL` 与 `EMBEDDING_API_KEY`：任一非空时走该 OpenAI 兼容服务，留空的一项沿用聊天的 `OPENAI_*`；两者都未配置时行为与原来一致（`DASHSCOPE_API_KEY` 优先，其次复用聊天配置）。只有空白的值视为未配置。
+- 预检命令把 `EMBEDDING_API_KEY` 计入已配置的凭据。`.env.example`、两份 README、部署手册与回归矩阵同步说明。
+
+### 验证证据
+
+- 新增 4 项回归：单独配置的 embedding 服务优先于 DashScope，且地址与密钥取自 `EMBEDDING_*`；只配置密钥时沿用聊天地址；空白值不覆盖 DashScope；预检识别独立密钥。Embedding 与预检相关测试合计 64 项通过。
+- 真实服务（宿主机直连）：独立请求 `/v1/embeddings` 返回 200、1024 维、约 1.2 秒；应用预检输出 `{"ok": true, "provider": "openai-compatible", "model": "Qwen/Qwen3-Embedding-0.6B", "dimensions": 1024}`，退出码 0。只设置 `EMBEDDING_*` 并同时放入一个无效的 `DASHSCOPE_API_KEY`，预检结果相同，说明优先级生效。
+- 用应用自己的 `LongTermMemory` 与 `KnowledgeService` 建库：22 个片段 2.7 秒，状态 `ready`。按 Agent 的参数（`top_k=5`、`min_score=0.55`）抽样检索 4 条：退货、会员两条命中对应政策，与政策无关的一条无命中。
+- 完整后端套件（一次性 MySQL 8 容器，Windows / Python 3.12.13）：**577 项全部通过**，即第三十三项的 573 项加本项新增的 4 项，无跳过、无失败、无错误。结束后测试容器已删除。
+
+### 验证边界
+
+- 服务地址与密钥只保存在仓库外的本地文件，没有写入仓库、日志或本文。日常 `.env` 没有改动，日常环境要使用这组凭据需要部署者自行添加配置。
+- 索引身份仍只含 provider 与模型名。只更换 `EMBEDDING_BASE_URL` 而模型名不变时不会自动重建，已在 `.env.example` 与部署手册中注明。
+- 本机容器的对外网络仍依赖未运行的本地代理，本项实测都在宿主机上完成，没有在容器内重复。

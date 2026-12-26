@@ -25,7 +25,7 @@ async def probe_embedding() -> dict:
     """Use the application's own client so the check follows its provider selection."""
     identity: dict = {}
     result = {"ok": False, "provider": None, "model": None}
-    if not (os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY")):
+    if not (os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("EMBEDDING_API_KEY")):
         return {**result, "reason": "credential_missing"}
     try:
         embeddings, identity = _build_embeddings()

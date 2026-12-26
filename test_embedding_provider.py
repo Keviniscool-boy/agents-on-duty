@@ -16,19 +16,25 @@ import memory.long_term as long_term_module
 from memory.long_term import LongTermMemory
 
 
+def _no_separate_embedding_service(monkeypatch):
+    monkeypatch.delenv("EMBEDDING_BASE_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+
+
 def test_provider_selection_prefers_dashscope_when_key_set(monkeypatch):
-    """配置了 DASHSCOPE_API_KEY 时走 DashScope 原生实现（默认模型不受本机 .env 覆盖）。"""
+    """未单独配置 embedding 服务时，配置了 DASHSCOPE_API_KEY 就走 DashScope 原生实现。"""
     # 开发者 .env 可能设置 EMBEDDING_MODEL；本测试只断言默认选择。
     monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    _no_separate_embedding_service(monkeypatch)
     monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
     embeddings, identity = long_term_module._build_embeddings()
-    assert identity["provider"] == "dashscope"
-    assert identity["model"] == "text-embedding-v3"
+    assert identity == {"provider": "dashscope", "model": "text-embedding-v3"}
     assert type(embeddings).__name__ == "DashScopeEmbeddings"
 
 
 def test_provider_selection_falls_back_to_openai_compatible(monkeypatch):
     """未配置 DashScope 时走 OpenAI 兼容接口，复用 OPENAI_BASE_URL。"""
+    _no_separate_embedding_service(monkeypatch)
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
@@ -37,6 +43,43 @@ def test_provider_selection_falls_back_to_openai_compatible(monkeypatch):
     # 惰性包装：真实客户端在首次调用时才构造。
     inner = embeddings._factory()
     assert type(inner).__name__ == "OpenAIEmbeddings"
+
+
+def test_separate_embedding_service_wins_over_dashscope(monkeypatch):
+    """单独配置了 embedding 服务时优先于 DashScope：向量可以和聊天模型用不同的服务。"""
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "chat-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://chat.example.com/v1")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embed.example.com/v1")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "embed-key")
+    monkeypatch.setenv("EMBEDDING_MODEL", "embed-model")
+    embeddings, identity = long_term_module._build_embeddings()
+    assert identity == {"provider": "openai-compatible", "model": "embed-model"}
+    inner = embeddings._factory()
+    assert inner.openai_api_base == "https://embed.example.com/v1"
+    assert inner.openai_api_key.get_secret_value() == "embed-key"
+
+
+def test_embedding_key_alone_keeps_chat_address(monkeypatch):
+    """只配置 EMBEDDING_API_KEY 时沿用聊天的地址，但使用 embedding 自己的密钥。"""
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "chat-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://chat.example.com/v1")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "embed-key")
+    inner = long_term_module._build_embeddings()[0]._factory()
+    assert inner.openai_api_base == "https://chat.example.com/v1"
+    assert inner.openai_api_key.get_secret_value() == "embed-key"
+
+
+def test_blank_embedding_settings_keep_dashscope(monkeypatch):
+    """EMBEDDING_BASE_URL / EMBEDDING_API_KEY 只有空白时视为未配置。"""
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "  ")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "")
+    embeddings, identity = long_term_module._build_embeddings()
+    assert identity["provider"] == "dashscope"
+    assert type(embeddings).__name__ == "DashScopeEmbeddings"
 
 
 class _RecordingEmbeddingsClient:
@@ -66,6 +109,7 @@ def _block_tokenizer(monkeypatch):
 
 
 def _openai_compatible(monkeypatch):
+    _no_separate_embedding_service(monkeypatch)
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")

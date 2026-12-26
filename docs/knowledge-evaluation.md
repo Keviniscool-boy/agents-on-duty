@@ -23,12 +23,13 @@
 | 备用路径：聊天模型所在的 OpenAI 兼容服务 | `/models` 共 18 个模型，没有 embedding 模型 |
 | 聊天模型（`gpt-6-luna`） | 单次探测 HTTP 200，约 5.8 秒，可用于评测 |
 
-需要的凭据，二选一（写入部署环境，`.env` 不入库）：
+Embedding 服务的配置方式（写入部署环境，`.env` 不入库；完整说明见 [部署手册](enterprise/04-部署与运维手册.md)）：
 
-1. **有效的阿里云百炼（DashScope）API key**，且账号能调用 `EMBEDDING_MODEL` 指定的模型。沿用 `DASHSCOPE_API_KEY` 即可，代码无需改动。
-2. **一个同时提供聊天模型和 `/embeddings` 的 OpenAI 兼容服务**：留空 `DASHSCOPE_API_KEY`，把 `EMBEDDING_MODEL` 改成该服务的 embedding 模型名。当前聊天服务不提供 embedding，这条路需要更换或新增服务。应用以原文调用 `/embeddings`，服务商不必支持 token 数组，应用也不需要另外联网下载分词文件。
+- **OpenAI 兼容的 embedding 服务**（可与聊天模型不是同一家）：设置 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` 与 `EMBEDDING_MODEL`。应用以原文调用 `/embeddings`，服务商不必支持 token 数组，应用也不需要另外联网下载分词文件。
+- **阿里云百炼（DashScope）**：设置 `DASHSCOPE_API_KEY` 与 `EMBEDDING_MODEL`，未单独配置上一项时生效。
+- 两者都未配置时复用聊天的 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。
 
-当前代码假定聊天与 embedding 共用 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。若两者来自不同服务，需要先增加独立的 embedding 地址与密钥配置，才能走第 2 条路。
+更换 embedding 服务后模型名也变了，启动时会检测到身份变化并重建索引；只换了地址而模型名不变时，需要手动删除 `vector_store/`。
 
 ## 运行
 

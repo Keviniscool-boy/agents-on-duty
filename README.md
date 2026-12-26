@@ -48,7 +48,7 @@ Agents on Duty 是一个可运行的客服 Agent 学习项目。它可以回答�
 ## 🚀 快速开始
 
 > [!TIP]
-> 需要 Docker、一个 OpenAI 兼容的聊天模型，以及一个 embedding 服务——配置 `DASHSCOPE_API_KEY` 走阿里云原生接口，或留空复用 `OPENAI_BASE_URL` 走任何 OpenAI 兼容接口。首次启动会为 `knowledge_base/` 中的政策文档生成向量索引。
+> 需要 Docker、一个 OpenAI 兼容的聊天模型，以及一个 embedding 服务——配置 `DASHSCOPE_API_KEY` 走阿里云原生接口，或走任何 OpenAI 兼容接口（默认复用 `OPENAI_BASE_URL`，可用 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` 单独指定）。首次启动会为 `knowledge_base/` 中的政策文档生成向量索引。
 
 Embedding 服务故障时，知识库问答会提示暂不可用。启动时索引更新失败会保留原索引但暂停知识检索；服务恢复后需重启以重试建库。`/health` 展示最近一次观察到的知识库状态，并非对所有依赖的实时探测。
 
@@ -59,7 +59,7 @@ cd agents-on-duty
 cp .env.example .env
 #    编辑 .env，至少填写：
 #    OPENAI_API_KEY / OPENAI_BASE_URL / MODEL_NAME
-#    EMBEDDING 服务凭据（DASHSCOPE_API_KEY 或 OPENAI_BASE_URL）、
+#    EMBEDDING 服务凭据（DASHSCOPE_API_KEY，或 EMBEDDING_BASE_URL / EMBEDDING_API_KEY）、
 #    MYSQL_PASSWORD、JWT_SECRET_KEY
 #    若 8080 已被占用，把 FRONTEND_PORT 改成 8081
 
