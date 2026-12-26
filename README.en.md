@@ -68,9 +68,9 @@ Chat requests pause the agent workflow; requests created directly on the orders 
 
 ## Next steps
 
-Stages 1–8 of the roadmap are merged. There is no real knowledge-answering baseline yet: the embedding credential is still unavailable. Next:
+Stages 1–8 of the roadmap are merged. Knowledge answering has a first real baseline (36 questions run once: 27 passed, 9 failed, every failure traced — see the [knowledge evaluation](docs/knowledge-evaluation.md)). Next:
 
-- establish the knowledge baseline first — once the credential works, run the fixed 36-question evaluation and trace each failure, then run the Pi vs LangGraph RAG comparison with real models/embeddings and add assertion-level citation/claim checks;
+- act on what the baseline exposed — deterministic routing that captures policy questions, the wait limits on rewriting and reranking, whether a refusal should also hand off — then repeat the same 36 questions three times for a stable result, run the Pi vs LangGraph RAG comparison and add assertion-level citation/claim checks;
 - add knowledge publishing and permissions; define the real business-system integration boundary and the single-host vs multi-instance deployment target before changing anything;
 - keep Pi as a knowledge-only experiment; refunds, approvals, permissions, idempotency and audit stay in LangGraph + FastAPI.
 
