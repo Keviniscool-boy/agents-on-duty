@@ -143,6 +143,22 @@ def test_case_expectations_accept_business_and_reject_unknown_actions(tmp_path):
     assert Counter(c["expected_action"] for c in load_cases(CASES_PATH)) == {"answer": 30, "handoff": 3, "business": 3}
 
 
+def test_case_expectations_reject_empty_keyword_alternative_groups(tmp_path):
+    from evaluation.run_rag_eval import load_cases
+
+    malformed = tmp_path / "malformed-keyword-groups.jsonl"
+    malformed.write_text(
+        json.dumps({
+            "id": "bad-group", "question": "q", "expected_action": "answer",
+            "expected_keywords": [], "expected_keyword_groups": [[]],
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="keyword groups"):
+        load_cases(malformed)
+
+
 def test_evaluation_uses_this_response_sources_not_answer_mentions_alone():
     from evaluation.run_rag_eval import score_response
     assert score_response(CASE, 200, DATA, 10)["passed"]
@@ -231,6 +247,18 @@ def test_keyword_scoring_does_not_remove_decimal_points_from_facts():
     assert not row["keyword_match"] and not row["passed"]
 
 
+def test_keyword_scoring_accepts_reviewed_alternatives_for_the_same_fact():
+    from evaluation.run_rag_eval import score_response
+
+    case = {**CASE, "expected_keywords": [],
+            "expected_keyword_groups": [["不支持", "不适用", "不能"]]}
+    reply = {**DATA, "response": "特殊商品不适用普通商品的七天无理由退货规则。来源 POL-X v1 §A"}
+
+    row = score_response(case, 200, reply, 10)
+
+    assert row["keyword_match"] and row["passed"]
+
+
 def test_rag_prompt_keeps_policy_scope_visible_for_ambiguous_product_questions():
     class RecordingModel:
         def __init__(self):
@@ -248,10 +276,15 @@ def test_rag_prompt_keeps_policy_scope_visible_for_ambiguous_product_questions()
     memory = SimpleNamespace(search=AsyncMock(return_value=[
         {"source": "POL-AFTER-MVP-001 v1 §无理由退货",
          "content": "商品状态及配件由人工核验。", "score": .9,
-         "metadata": {"scope": {"product_types": ["normal"]}}},
+         "metadata": {"doc_id": "POL-AFTER-MVP-001",
+                       "scope": {"product_types": ["normal"]}}},
         {"source": "POL-AFTER-SPECIAL-001 v1 §适用范围",
          "content": "特殊商品不适用普通商品的无理由退货规则。", "score": .8,
-         "metadata": {"scope": {"product_types": ["special"]}}},
+         "metadata": {"doc_id": "POL-AFTER-SPECIAL-001",
+                       "scope": {"product_types": ["special"]}}},
+        {"source": "POL-ACCOUNT-001 v1 §开户资料", "content": "开户指南。", "score": .7,
+         "metadata": {"doc_id": "POL-ACCOUNT-001",
+                       "scope": {"product_types": ["normal"]}}},
     ]))
     model = RecordingModel()
 
@@ -265,6 +298,8 @@ def test_rag_prompt_keeps_policy_scope_visible_for_ambiguous_product_questions()
     assert "适用商品类型：normal" in rerank_prompt
     assert "适用商品类型：special" in rerank_prompt
     assert "保留各自适用类别" in model.calls[1][0].content
+    assert "来源：POL-ACCOUNT-001 v1 §开户资料\n内容：开户指南。" in rerank_prompt
+    assert "来源：POL-ACCOUNT-001 v1 §开户资料\n适用商品类型：" not in rerank_prompt
     assert "适用商品类型：normal" in prompt_text
     assert "适用商品类型：special" in prompt_text
     assert "用户未说明商品类别" in answer_prompt[0].content
@@ -272,3 +307,31 @@ def test_rag_prompt_keeps_policy_scope_visible_for_ambiguous_product_questions()
         "POL-AFTER-MVP-001 v1 §无理由退货",
         "POL-AFTER-SPECIAL-001 v1 §适用范围",
     ]
+
+
+def test_non_after_sales_product_metadata_does_not_change_account_answers():
+    class RecordingModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ainvoke(self, messages):
+            self.calls.append(messages)
+            replies = ["开户需要准备什么？", "0", "开户需要本人身份证原件。"]
+            return AIMessage(content=replies[len(self.calls) - 1])
+
+    memory = SimpleNamespace(search=AsyncMock(return_value=[
+        {"source": "POL-ACCOUNT-001 v1 §开户资料",
+         "content": "开户需要准备本人身份证原件。", "score": .9,
+         "metadata": {"doc_id": "POL-ACCOUNT-001",
+                       "scope": {"product_types": ["normal"]}}},
+    ]))
+    model = RecordingModel()
+
+    result = asyncio.run(KnowledgeRAGAgent(model, memory).process({
+        "messages": [HumanMessage(content="开户需要准备什么？")]
+    }))
+
+    prompt_text = "\n".join(message.content for message in model.calls[-1])
+    assert "适用商品类型" not in prompt_text
+    assert "售后商品政策" not in model.calls[-1][0].content
+    assert "开户需要本人身份证原件" in result["final_response"]

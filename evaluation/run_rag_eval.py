@@ -31,6 +31,13 @@ def load_cases(path=CASES_PATH):
     for case in cases:
         if not case.get("question") or case.get("expected_action") not in EXPECTED_ACTIONS:
             raise ValueError("invalid evaluation case")
+        keyword_groups = case.get("expected_keyword_groups", [])
+        if not isinstance(keyword_groups, list) or any(
+            not isinstance(group, list) or not group
+            or any(not isinstance(keyword, str) or not keyword.strip() for keyword in group)
+            for group in keyword_groups
+        ):
+            raise ValueError("invalid expected keyword groups")
     return cases
 
 
@@ -69,8 +76,20 @@ def score_response(case, status, data, elapsed_ms, *, error=""):
 
     normalized_answer = normalize_keyword_text(answer_body)
     normalized_keywords = [normalize_keyword_text(keyword) for keyword in keywords]
-    keyword_match = bool(normalized_keywords) and all(
+    normalized_keyword_groups = [
+        [normalize_keyword_text(keyword) for keyword in group]
+        for group in case.get("expected_keyword_groups", [])
+    ]
+    keyword_expectations_present = bool(normalized_keywords or normalized_keyword_groups)
+    required_keywords_match = all(
         keyword and keyword in normalized_answer for keyword in normalized_keywords
+    )
+    alternative_groups_match = all(
+        any(keyword and keyword in normalized_answer for keyword in group)
+        for group in normalized_keyword_groups
+    )
+    keyword_match = (
+        keyword_expectations_present and required_keywords_match and alternative_groups_match
     )
     action_match = actual_action == case["expected_action"]
     return {
@@ -205,7 +224,7 @@ async def run(args):
         "path": "server_loaded_corpus", "sha256": initial.get("corpus_fingerprint", ""),
         "documents": initial.get("documents", 0),
     }, extra={
-        "suite_version": "2026.12-rag-reviewed-v4", "model": initial.get("model", ""),
+        "suite_version": "2026.12-rag-reviewed-v6", "model": initial.get("model", ""),
         "embedding_model": initial.get("embedding_model", ""), "embedding_provider": initial.get("embedding_provider", ""),
         "configuration_fingerprint": initial.get("configuration_fingerprint", ""),
         "server_before": initial, "server_after": final, "environment_consistent": consistent,

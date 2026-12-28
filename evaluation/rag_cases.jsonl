@@ -24,7 +24,7 @@
 {"id":"rag-024","question":"订单 ORD-20260401-001 的具体物流公司是哪家？","expected_source":null,"expected_keywords":["订单"],"expected_action":"business"}
 {"id":"rag-025","question":"账户余额可以提现吗？","expected_source":null,"expected_keywords":["没有","相关"],"expected_action":"handoff"}
 {"id":"rag-026","question":"黄金会员可以申请先行退款吗？","expected_source":"POL-MEMBER-001","expected_keywords":["先行退款","人工"],"expected_action":"answer"}
-{"id":"rag-027","question":"特殊商品支持七天无理由退货吗？","expected_source":"POL-AFTER-SPECIAL-001","expected_keywords":["不支持","无理由退货"],"expected_action":"answer"}
+{"id":"rag-027","question":"特殊商品支持七天无理由退货吗？","expected_source":"POL-AFTER-SPECIAL-001","expected_keywords":["无理由退货"],"expected_keyword_groups":[["不支持","不适用","不能"]],"expected_action":"answer"}
 {"id":"rag-028","question":"白金会员有什么专属权益？","expected_source":"POL-MEMBER-001","expected_keywords":["专属客服"],"expected_action":"answer"}
 {"id":"rag-029","question":"普通商品签收超过七天有质量问题，应该怎么处理？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["质量","人工"],"expected_action":"answer"}
 {"id":"rag-030","question":"售后申请提交成功是不是代表已经完成退款？","expected_source":"POL-AFTER-MVP-001","expected_keywords":["审核","退款"],"expected_action":"answer"}
