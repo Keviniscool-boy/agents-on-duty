@@ -207,3 +207,68 @@ def test_reference_appendix_cannot_make_a_wrong_answer_pass_keyword_checks():
     from evaluation.run_rag_eval import score_response
     row = score_response(CASE, 200, {**DATA, "response": "可以在30天内退货。\n\n参考片段：\nPOL-X v1 §A：7 天内申请。"}, 10)
     assert row["source_match"] and not row["keyword_match"] and not row["passed"]
+
+
+def test_keyword_scoring_ignores_spacing_and_punctuation_without_ignoring_meaning():
+    from evaluation.run_rag_eval import score_response
+
+    case = {**CASE, "expected_keywords": ["6个月", "30分钟"]}
+    reply = {**DATA, "response": "期限为 6 个月，开户通常需要 15 至 30 分钟。来源 POL-X v1 §A"}
+
+    row = score_response(case, 200, reply, 10)
+
+    assert row["keyword_match"] and row["passed"]
+
+
+def test_keyword_scoring_does_not_remove_decimal_points_from_facts():
+    from evaluation.run_rag_eval import score_response
+
+    case = {**CASE, "expected_keywords": ["3.5%"]}
+    reply = {**DATA, "response": "参考年化收益率为 35%。来源 POL-X v1 §A"}
+
+    row = score_response(case, 200, reply, 10)
+
+    assert not row["keyword_match"] and not row["passed"]
+
+
+def test_rag_prompt_keeps_policy_scope_visible_for_ambiguous_product_questions():
+    class RecordingModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ainvoke(self, messages):
+            self.calls.append(messages)
+            replies = [
+                "申请退货时商品需要满足什么条件？",
+                "0,1",
+                "普通商品状态及配件由人工核验；特殊商品不适用普通商品无理由退货。",
+            ]
+            return AIMessage(content=replies[len(self.calls) - 1])
+
+    memory = SimpleNamespace(search=AsyncMock(return_value=[
+        {"source": "POL-AFTER-MVP-001 v1 §无理由退货",
+         "content": "商品状态及配件由人工核验。", "score": .9,
+         "metadata": {"scope": {"product_types": ["normal"]}}},
+        {"source": "POL-AFTER-SPECIAL-001 v1 §适用范围",
+         "content": "特殊商品不适用普通商品的无理由退货规则。", "score": .8,
+         "metadata": {"scope": {"product_types": ["special"]}}},
+    ]))
+    model = RecordingModel()
+
+    result = asyncio.run(KnowledgeRAGAgent(model, memory).process({
+        "messages": [HumanMessage(content="申请退货时商品需要满足什么条件？")]
+    }))
+
+    answer_prompt = model.calls[-1]
+    prompt_text = "\n".join(message.content for message in answer_prompt)
+    rerank_prompt = "\n".join(message.content for message in model.calls[1])
+    assert "适用商品类型：normal" in rerank_prompt
+    assert "适用商品类型：special" in rerank_prompt
+    assert "保留各自适用类别" in model.calls[1][0].content
+    assert "适用商品类型：normal" in prompt_text
+    assert "适用商品类型：special" in prompt_text
+    assert "用户未说明商品类别" in answer_prompt[0].content
+    assert result["sub_results"]["sources"] == [
+        "POL-AFTER-MVP-001 v1 §无理由退货",
+        "POL-AFTER-SPECIAL-001 v1 §适用范围",
+    ]

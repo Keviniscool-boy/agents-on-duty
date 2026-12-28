@@ -60,7 +60,18 @@ def score_response(case, status, data, elapsed_ms, *, error=""):
     # Synthesizer appends verbatim reference excerpts. Their correct facts must
     # never hide a wrong generated answer during lexical regression checks.
     answer_body = answer.split("\n\n参考片段：\n", 1)[0] if isinstance(answer, str) else ""
-    keyword_match = bool(keywords) and all(k in answer_body for k in keywords)
+    def normalize_keyword_text(value):
+        return re.sub(
+            r"[\s，。！？、；：,!?;:（）()【】\[\]“”\"'‘’]+",
+            "",
+            str(value),
+        ).casefold()
+
+    normalized_answer = normalize_keyword_text(answer_body)
+    normalized_keywords = [normalize_keyword_text(keyword) for keyword in keywords]
+    keyword_match = bool(normalized_keywords) and all(
+        keyword and keyword in normalized_answer for keyword in normalized_keywords
+    )
     action_match = actual_action == case["expected_action"]
     return {
         "id": case["id"], "question": case["question"], "status_code": status,
